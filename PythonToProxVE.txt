@@ -1,0 +1,678 @@
+﻿اتصال پایتون به Proxmox VE
+
+دو راه اصلی برای کار با Proxmox از پایتون وجود داره:
+
+    کتابخانه proxmoxer (ساده‌ترین و پیشنهادی) — یک wrapper روی REST API
+
+    درخواست مستقیم به REST API با requests
+
+هر دو رو با هم می‌بینیم.
+۱) آماده‌سازی
+bash
+
+pip install proxmoxer requests
+
+قبل از هر چیز مطمئن شو که از سیستم خودت می‌تونی به پنل Proxmox (پورت پیش‌فرض 8006) دسترسی داشته باشی. آدرس API به شکل زیره:
+text
+
+https://<PVE_HOST>:8006/api2/json/
+
+۲) احراز هویت
+
+سه روش رایج:
+الف) با یوزر و پسورد
+
+مناسب برای تست، ولی برای اسکریپت‌های دائمی توصیه نمی‌شه (خصوصاً اگه 2FA فعال باشه که کار رو خراب می‌کنه).
+ب) با API Token (روش پیشنهادی)
+
+در پنل: Datacenter → Permissions → API Tokens → Add
+یک توکن بساز و مقدار Secret رو (فقط یک‌بار نشون داده می‌شه) ذخیره کن. یادت نره به همون User مربوطه ACL بدی (مثلاً role PVEAdmin روی مسیر /).
+ج) با Ticket (روش REST خام)
+
+مشابه لاگین پنل، یک کوکی و CSRF دریافت می‌کنی.
+۳) روش اول: با proxmoxer
+اتصال با پسورد
+python
+
+from proxmoxer import ProxmoxAPI
+import urllib3
+urllib3.disable_warnings()  # فقط اگه گواهی SSL معتبر نداری
+
+proxmox = ProxmoxAPI(
+    "192.168.1.10",        # IP یا دامنه PVE
+    user="root@pam",
+    password="mypassword",
+    verify_ssl=False,      # در محیط واقعی True و CA بده
+    timeout=30,
+)
+
+اتصال با API Token
+python
+
+proxmox = ProxmoxAPI(
+    "192.168.1.10",
+    user="automation@pve",       # یا root@pam
+    token_name="mytoken",
+    token_value="xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx",
+    verify_ssl=False,
+)
+
+از این لحظه proxmox مثل یک درخت از endpointهاست و با .get()، .post()، .put()، .delete() کار می‌کنه.
+چند عملیات پرکاربرد
+python
+
+# لیست نودها
+nodes = proxmox.nodes.get()
+print(nodes)
+
+# وضعیت یک نود
+print(proxmox.nodes("pve1").status.get())
+
+# لیست ماشین‌های مجازی (QEMU/KVM)
+vms = proxmox.nodes("pve1").qemu.get()
+for vm in vms:
+    print(vm["vmid"], vm["name"], vm["status"])
+
+# لیست کانتینرها (LXC)
+ct = proxmox.nodes("pve1").lxc.get()
+
+# وضعیت یک VM خاص
+status = proxmox.nodes("pve1").qemu(100).status.current.get()
+print(status)
+
+# روشن / خاموش / ریست
+proxmox.nodes("pve1").qemu(100).status.start.post()
+proxmox.nodes("pve1").qemu(100).status.shutdown.post()
+proxmox.nodes("pve1").qemu(100).status.reboot.post()
+proxmox.nodes("pve1").qemu(100).status.stop.post()   # kill
+
+# اسنپ‌شات
+proxmox.nodes("pve1").qemu(100).snapshot.post(snapname="before-update")
+print(proxmox.nodes("pve1").qemu(100).snapshot.get())
+proxmox.nodes("pve1").qemu(100).snapshot("before-update").delete()
+
+# لیست storage ها و محتویات
+print(proxmox.nodes("pve1").storage.get())
+print(proxmox.nodes("pve1").storage("local-lvm").content.get())
+
+# ساخت VM جدید (مثال حداقلی)
+proxmox.nodes("pve1").qemu.post(
+    vmid=101,
+    name="test-vm",
+    memory=2048,
+    cores=2,
+    sockets=1,
+    ostype="l26",
+    net0="virtio,bridge=vmbr0",
+    scsi0="local-lvm:8",
+    ide2="local:iso/ubuntu-22.04.iso,media=cdrom",
+    boot="order=scsi0",
+)
+
+# حذف VM
+proxmox.nodes("pve1").qemu(101).delete()
+
+پیگیری تسک‌ها (UPID)
+
+اکثر عملیات سنگین در Proxmox «تسک» برمی‌گردونن که یک رشته UPID هست. برای دیدن وضعیتش:
+python
+
+upid = proxmox.nodes("pve1").qemu(100).status.start.post()
+# upid مثل: "UPID:pve1:000A1B2C:...:qmstart:100:root@pam:"
+
+import time
+while True:
+    st = proxmox.nodes("pve1").tasks(upid).status.get()
+    print(st["status"], st.get("exitstatus"))
+    if st["status"] == "stopped":
+        break
+    time.sleep(1)
+
+۴) روش دوم: REST API مستقیم با requests
+
+وقتی می‌خوای دقیقاً ببینی زیر کاپوت چی می‌گذره، یا proxmoxer رو نمی‌خوای.
+لاگین با Ticket + CSRF
+python
+
+import requests, urllib3
+urllib3.disable_warnings()
+
+BASE = "https://192.168.1.10:8006/api2/json"
+s = requests.Session()
+s.verify = False
+
+r = s.post(
+    f"{BASE}/access/ticket",
+    data={"username": "root@pam", "password": "mypassword"},
+)
+r.raise_for_status()
+data = r.json()["data"]
+
+ticket = data["ticket"]
+csrf   = data["CSRFPreventionToken"]
+
+s.cookies.set("PVEAuthCookie", ticket, domain="192.168.1.10")
+
+# GET
+r = s.get(f"{BASE}/nodes")
+print(r.json()["data"])
+
+# POST (نیاز به CSRF)
+r = s.post(
+    f"{BASE}/nodes/pve1/qemu/100/status/start",
+    headers={"CSRFPreventionToken": csrf},
+)
+print(r.json())
+
+با API Token (بدون لاگین، تمیزتر)
+python
+
+USER      = "automation@pve"
+TOKEN_ID  = "mytoken"
+SECRET    = "xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"
+HEADERS   = {"Authorization": f"PVEAPIToken={USER}!{TOKEN_ID}={SECRET}"}
+
+r = requests.get(f"{BASE}/nodes", headers=HEADERS, verify=False)
+print(r.json()["data"])
+
+# POST هم دیگه نیازی به CSRF نداره، فقط همون هدر
+r = requests.post(
+    f"{BASE}/nodes/pve1/qemu/100/status/start",
+    headers=HEADERS, verify=False,
+)
+
+۵) نکته‌های مهمی که معمولاً به مشکل می‌خورن
+موضوع	توضیح
+SSL	Proxmox به‌طور پیش‌فرض گواهی self-signed داره. یا verify=False بذار یا CA واقعی نصب کن.
+2FA / TOTP	اگه برای یوزر 2FA فعاله، لاگین با پسورد کار نمی‌کنه → از API Token استفاده کن.
+Privilege Separation	هنگام ساخت توکن اگه تیکش رو بزنی، توکن به‌طور پیش‌فرض هیچ دسترسی‌ای نداره و باید صریحاً ACL بگیری.
+Realm	root@pam, user@pve, user@ldap — دقت کن realm درست باشه.
+پورت	همیشه :8006 (نه 443).
+CSRF	فقط در احراز هویت با ticket لازمه، با token نه.
+UPID	جواب اکثر postها فقط UPID هست؛ خودِ عملیات async اجرا می‌شه.
+پرمیشن	برای ساخت/حذف VM نیاز به role مثل PVEAdmin یا VM.Allocate + VM.Config.* داری.
+۶) یک مثال کامل و تمیز
+python
+
+# pve_client.py
+import time, urllib3
+from proxmoxer import ProxmoxAPI
+
+urllib3.disable_warnings()
+
+def connect(host, user, token_name, token_value):
+    return ProxmoxAPI(
+        host,
+        user=user,
+        token_name=token_name,
+        token_value=token_value,
+        verify_ssl=False,
+        timeout=30,
+    )
+
+def wait_task(pve, node, upid, poll=1.0, timeout=600):
+    t0 = time.time()
+    while time.time() - t0 < timeout:
+        st = pve.nodes(node).tasks(upid).status.get()
+        if st["status"] == "stopped":
+            return st.get("exitstatus") == "OK", st
+        time.sleep(poll)
+    raise TimeoutError(upid)
+
+if __name__ == "__main__":
+    pve = connect(
+        "192.168.1.10",
+        "automation@pve",
+        "mytoken",
+        "xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx",
+    )
+
+    for n in pve.nodes.get():
+        print(n["node"], n["status"], n["cpu"], n["mem"])
+
+    upid = pve.nodes("pve1").qemu(100).status.start.post()
+    ok, st = wait_task(pve, "pve1", upid)
+    print("started:", ok, st)
+
+جمع‌بندی
+
+    برای ۹۹٪ کارها proxmoxer + API Token بهترین گزینه‌ست: کد کم، خوانا، پوشش کامل API.
+
+    اگه فقط یک عملیات کوچیک لازم داری یا می‌خوای وابستگی اضافه نکنی، REST مستقیم با requests هم عالیه.
+
+    برای اسکریپت‌های عملیاتی همیشه API Token بساز، با کمترین دسترسی لازم (ACL)، و در نهایت verify_ssl=True با CA واقعی.
+
+اگه بگی می‌خوای دقیقاً چه کاری انجام بدی (مثلاً بکاپ خودکار، مدیریت منابع، ساخت خودکار VM برای CI/CD و…) می‌تونم نمونهٔ کامل‌تری مخصوص همون سناریو بنویسم.
+This response is AI-generated, for reference only.
+بساز
+
+User says "بساز" (build it). They want me to build a complete example based on one of the scenarios I mentioned. Let me pick a practical, useful one - probably an automated VM provisioning/management script, or backup automation. Let me build something comprehensive and useful.
+
+I'll build a complete, production-ready script. Let me pick "auto VM creation + backup" as a good comprehensive example. Or maybe a full VM management tool with CLI.
+
+Let me build a comprehensive VM provisioning + management tool that covers:
+
+    Auto VM creation from template
+
+    Wait for task completion
+
+    Backup automation
+
+    Cleanup old backups
+
+    Reporting
+
+That's practical and covers most needs. Let me write it well.
+
+I'll structure it as a complete, runnable script with:
+
+    Config via env vars
+
+    Connection helper
+
+    Task waiter
+
+    Clone from template
+
+    Configure VM
+
+    Start VM
+
+    Backup VM
+
+    Cleanup old backups
+
+    Report/status
+
+Let me write clean code with comments in Persian.
+ابزار خودکار مدیریت VM در Proxmox با پایتون
+
+یک اسکریپت کامل و قابل‌استفاده که کارهای رایج رو پوشش می‌ده: ساخت VM از Template، تنظیم منابع، استارت، بکاپ و پاک‌سازی بکاپ‌های قدیمی. همه‌چیز با API Token و مدیریت تسک‌ها.
+ساختار پروژه
+text
+
+pve-tool/
+├── config.py
+├── pve.py
+├── provision.py
+├── backup.py
+└── cli.py
+
+config.py — تنظیمات از متغیرهای محیطی
+python
+
+# config.py
+import os
+
+PVE_HOST       = os.getenv("PVE_HOST", "192.168.1.10")
+PVE_USER       = os.getenv("PVE_USER", "automation@pve")
+PVE_TOKEN_NAME = os.getenv("PVE_TOKEN_NAME", "pvetool")
+PVE_TOKEN      = os.getenv("PVE_TOKEN", "")
+PVE_NODE       = os.getenv("PVE_NODE", "pve1")
+PVE_VERIFY_SSL = os.getenv("PVE_VERIFY_SSL", "false").lower() == "true"
+
+# برای ساخت VM از روی قالب
+TEMPLATE_VMID  = int(os.getenv("TEMPLATE_VMID", "9000"))
+TEMPLATE_STORAGE = os.getenv("TEMPLATE_STORAGE", "local-lvm")
+TEMPLATE_BRIDGE  = os.getenv("TEMPLATE_BRIDGE", "vmbr0")
+
+# برای بکاپ
+BACKUP_STORAGE   = os.getenv("BACKUP_STORAGE", "backup-store")
+BACKUP_KEEP_DAYS = int(os.getenv("BACKUP_KEEP_DAYS", "7"))
+
+# برای تعریف گروه VM (در سناریوهای ساده)
+VM_NAME_PREFIX = os.getenv("VM_NAME_PREFIX", "auto")
+
+    نکته امنیتی: توکن رو هیچ‌وقت داخل کد نذار. از .env یا systemd Environment= استفاده کن:
+    bash
+
+    export PVE_HOST="10.0.0.5"
+    export PVE_USER="automation@pve"
+    export PVE_TOKEN_NAME="pvetool"
+    export PVE_TOKEN="xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"
+
+pve.py — اتصال و ابزارهای پایه
+python
+
+# pve.py
+import time, logging, urllib3
+from proxmoxer import ProxmoxAPI
+from proxmoxer.core import ResourceException
+import config
+
+urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+log = logging.getLogger("pve")
+
+
+def connect() -> ProxmoxAPI:
+    """اتصال امن با API Token."""
+    return ProxmoxAPI(
+        config.PVE_HOST,
+        user=config.PVE_USER,
+        token_name=config.PVE_TOKEN_NAME,
+        token_value=config.PVE_TOKEN,
+        verify_ssl=config.PVE_VERIFY_SSL,
+        timeout=60,
+    )
+
+
+def wait_task(pve, node, upid, poll=1.0, timeout=1800, label=""):
+    """منتظر موندن برای پایان یک تسک و برگردوندن وضعیت."""
+    t0 = time.time()
+    while time.time() - t0 < timeout:
+        st = pve.nodes(node).tasks(upid).status.get()
+        if st["status"] == "stopped":
+            ok = st.get("exitstatus") == "OK"
+            if not ok:
+                log.error("task failed [%s]: %s", label, st.get("exitstatus"))
+            return ok, st
+        time.sleep(poll)
+    raise TimeoutError(f"task timeout: {upid} ({label})")
+
+
+def next_vmid(pve) -> int:
+    """گرفتن vmid بعدی از PVE."""
+    return int(pve.cluster.nextid.get())
+
+
+def vm_exists(pve, node, vmid) -> bool:
+    try:
+        pve.nodes(node).qemu(vmid).status.current.get()
+        return True
+    except ResourceException as e:
+        if e.status_code == 500 or e.status_code == 404:
+            return False
+        raise
+
+
+def vm_status(pve, node, vmid) -> str:
+    return pve.nodes(node).qemu(vmid).status.current.get()["status"]
+
+provision.py — ساخت VM از روی Template
+python
+
+# provision.py
+import logging
+from pve import connect, wait_task, next_vmid, vm_status, vm_exists
+import config
+
+log = logging.getLogger("provision")
+
+
+def clone_vm(name: str, cores=2, memory=2048, disk_gb=None,
+             ip_config=None, vmid=None) -> int:
+    """
+    یک VM از روی قالب کپی می‌کنه، منابع رو تنظیم می‌کنه و روشنش می‌کنه.
+    ip_config اگر بده مثلا: "ip=10.0.0.50/24,gw=10.0.0.1"
+    برمی‌گردونه: vmid ساخته‌شده
+    """
+    pve  = connect()
+    node = config.PVE_NODE
+
+    vmid = vmid or next_vmid(pve)
+    log.info("cloning template %s -> vmid=%s name=%s", config.TEMPLATE_VMID, vmid, name)
+
+    # 1) clone با full copy (تا از قالب مستقل بشه)
+    upid = pve.nodes(node).qemu(config.TEMPLATE_VMID).clone.post(
+        newid=vmid,
+        name=name,
+        full=1,
+        target=node,
+        storage=config.TEMPLATE_STORAGE,
+    )
+    ok, _ = wait_task(pve, node, upid, label="clone")
+    if not ok:
+        raise RuntimeError("clone failed")
+
+    # 2) تنظیم منابع
+    cfg = {
+        "cores":  cores,
+        "sockets": 1,
+        "memory": memory,
+        "net0": f"virtio,bridge={config.TEMPLATE_BRIDGE}",
+    }
+    if ip_config:
+        cfg["ipconfig0"] = ip_config
+
+    log.info("configuring vmid=%s %s", vmid, cfg)
+    upid = pve.nodes(node).qemu(vmid).config.put(**cfg)
+    wait_task(pve, node, upid, label="config")
+
+    # 3) بزرگ کردن دیسک در صورت نیاز (فقط افزایش مجازه)
+    if disk_gb:
+        log.info("resizing scsi0 to %sG", disk_gb)
+        upid = pve.nodes(node).qemu(vmid).resize.put(disk="scsi0", size=f"{disk_gb}G")
+        wait_task(pve, node, upid, label="resize")
+
+    # 4) استارت
+    log.info("starting vmid=%s", vmid)
+    upid = pve.nodes(node).qemu(vmid).status.start.post()
+    wait_task(pve, node, upid, label="start")
+
+    # 5) صبر تا qemu واقعاً running بشه
+    for _ in range(30):
+        if vm_status(pve, node, vmid) == "running":
+            break
+        import time; time.sleep(1)
+
+    log.info("vmid=%s ready", vmid)
+    return vmid
+
+
+def destroy_vm(vmid: int, purge=True):
+    """خاموش کردن (اگر روشنه) و حذف کامل VM."""
+    pve  = connect()
+    node = config.PVE_NODE
+
+    if not vm_exists(pve, node, vmid):
+        log.warning("vmid=%s not found, skipping", vmid)
+        return
+
+    if vm_status(pve, node, vmid) != "stopped":
+        log.info("stopping vmid=%s", vmid)
+        upid = pve.nodes(node).qemu(vmid).status.stop.post()
+        wait_task(pve, node, upid, label="stop")
+
+    log.info("destroying vmid=%s", vmid)
+    upid = pve.nodes(node).qemu(vmid).delete(purge=1 if purge else 0)
+    wait_task(pve, node, upid, label="destroy")
+
+backup.py — بکاپ و پاک‌سازی بکاپ‌های قدیمی
+python
+
+# backup.py
+import time, logging
+from pve import connect, wait_task
+import config
+
+log = logging.getLogger("backup")
+
+
+def backup_vm(vmid: int, mode="snapshot", compress="zstd") -> str:
+    """
+    از VM بکاپ می‌گیره. mode: snapshot | suspend | stop
+    برمی‌گردونه: نام فایل بکاپ (volid)
+    """
+    pve  = connect()
+    node = config.PVE_NODE
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    log.info("backing up vmid=%s", vmid)
+
+    upid = pve.nodes(node).vzdump.post(
+        vmid=vmid,
+        storage=config.BACKUP_STORAGE,
+        mode=mode,
+        compress=compress,
+        notes=f"auto backup {stamp}",
+        prune_backups="keep-daily=7,keep-weekly=4",   # خود PVE هم هرس می‌کنه
+    )
+    ok, st = wait_task(pve, node, upid, label=f"backup-{vmid}", timeout=7200)
+    if not ok:
+        raise RuntimeError(f"backup failed: {st.get('exitstatus')}")
+
+    # پیدا کردن آخرین فایل بکاپ این VM
+    vols = pve.nodes(node).storage(config.BACKUP_STORAGE).content.get(
+        content="backup", vmid=vmid
+    )
+    vols.sort(key=lambda v: v.get("ctime", 0), reverse=True)
+    latest = vols[0]["volid"] if vols else None
+    log.info("backup done: %s", latest)
+    return latest
+
+
+def cleanup_old_backups(keep_days=None):
+    """
+    بکاپ‌های قدیمی‌تر از keep_days روز رو از storage حذف می‌کنه.
+    (PVE خودش هم از prune استفاده می‌کنه ولی این برای کنترل دقیق‌تره)
+    """
+    keep_days = keep_days or config.BACKUP_KEEP_DAYS
+    pve  = connect()
+    node = config.PVE_NODE
+    cutoff = time.time() - keep_days * 86400
+
+    items = pve.nodes(node).storage(config.BACKUP_STORAGE).content.get(content="backup")
+    deleted = 0
+    for it in items:
+        if it.get("ctime", 0) < cutoff:
+            log.info("deleting old backup: %s", it["volid"])
+            upid = pve.nodes(node).storage(config.BACKUP_STORAGE).content(it["volid"]).delete()
+            wait_task(pve, node, upid, label="cleanup")
+            deleted += 1
+    log.info("cleanup done, %d file(s) removed", deleted)
+    return deleted
+
+cli.py — رابط خط فرمان
+python
+
+# cli.py
+import argparse, logging, sys
+from pve import connect, vm_status, vm_exists
+import provision, backup
+import config
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s %(levelname)-7s %(name)s: %(message)s",
+)
+log = logging.getLogger("cli")
+
+
+def cmd_list(_):
+    pve = connect()
+    for vm in pve.nodes(config.PVE_NODE).qemu.get():
+        print(f"{vm['vmid']:>5}  {vm['status']:<8}  {vm['name']}")
+
+
+def cmd_create(args):
+    vmid = provision.clone_vm(
+        name=args.name,
+        cores=args.cores,
+        memory=args.memory,
+        disk_gb=args.disk,
+        ip_config=args.ip,
+        vmid=args.vmid,
+    )
+    print(f"created vmid={vmid}")
+
+
+def cmd_destroy(args):
+    provision.destroy_vm(args.vmid)
+    print(f"destroyed vmid={args.vmid}")
+
+
+def cmd_backup(args):
+    vol = backup.backup_vm(args.vmid, mode=args.mode)
+    print(f"backup: {vol}")
+
+
+def cmd_cleanup(_):
+    n = backup.cleanup_old_backups()
+    print(f"removed {n} old backup(s)")
+
+
+def main():
+    p = argparse.ArgumentParser(prog="pve-tool")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    sub.add_parser("list").set_defaults(func=cmd_list)
+
+    c = sub.add_parser("create")
+    c.add_argument("--name", required=True)
+    c.add_argument("--vmid", type=int)
+    c.add_argument("--cores", type=int, default=2)
+    c.add_argument("--memory", type=int, default=2048)
+    c.add_argument("--disk", type=int, help="اندازه دیسک به گیگ (فقط افزایش)")
+    c.add_argument("--ip", help='مثال: "ip=10.0.0.50/24,gw=10.0.0.1"')
+    c.set_defaults(func=cmd_create)
+
+    d = sub.add_parser("destroy")
+    d.add_argument("vmid", type=int)
+    d.set_defaults(func=cmd_destroy)
+
+    b = sub.add_parser("backup")
+    b.add_argument("vmid", type=int)
+    b.add_argument("--mode", default="snapshot", choices=["snapshot", "suspend", "stop"])
+    b.set_defaults(func=cmd_backup)
+
+    sub.add_parser("cleanup").set_defaults(func=cmd_cleanup)
+
+    args = p.parse_args()
+    try:
+        args.func(args)
+    except Exception as e:
+        log.error("error: %s", e)
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()
+
+نحوه استفاده
+bash
+
+# لیست VMها
+python cli.py list
+
+# ساخت VM جدید
+python cli.py create --name web-01 --cores 4 --memory 4096 \
+    --disk 40 --ip "ip=10.0.0.50/24,gw=10.0.0.1"
+
+# بکاپ snapshot
+python cli.py backup 100
+
+# پاک‌سازی بکاپ‌های قدیمی‌تر از ۷ روز
+python cli.py cleanup
+
+# حذف VM
+python cli.py destroy 101
+
+نکات و شیوه‌های امنیتی که این اسکریپت رعایت می‌کنه
+
+    API Token به‌جای پسورد → با 2FA سازگار، قابل revoke، قابل محدودسازی.
+
+    همه تسک‌ها با wait_task پیگیری می‌شن → خطاها پنهان نمی‌شن.
+
+    full=1 در clone → VM از قالب مستقل می‌شه.
+
+    purge=1 در destroy → دیسک‌ها و کانفیگ هم پاک می‌شن.
+
+    prune_backups هم در PVE و هم در کد → دو لایه محافظت برای space.
+
+    کانفیگ در env vars → هیچ secret داخل کد نیست.
+
+    vm_exists قبل از عملیات → idempotent-safe.
+
+قدم بعدی برای محیط واقعی
+
+    یک API Token با کمترین دسترسی بساز (role مثل PVEVMAdmin روی /vms).
+
+    PVE_TOKEN رو در .env یا secret manager بذار.
+
+    برای اجرای زمان‌بندی‌شده (مثلاً بکاپ شبانه) از systemd timer یا cron استفاده کن:
+    bash
+
+    0 2 * * * PVE_TOKEN="..." python /opt/pve-tool/cli.py backup 100
+
+    برای چند نود، PVE_NODE رو پارامتری کن و روی نودها حلقه بزن.
+
+اگه بخوای می‌تونم این رو به FastAPI تبدیل کنم که از راه دور با curl بشه VM ساخت، یا یک نسخه Ansible-like براش بنویسم که از یک فایل YAML چند تا VM بسازه.

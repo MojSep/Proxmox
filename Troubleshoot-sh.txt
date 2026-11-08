@@ -1,0 +1,2591 @@
+﻿دسته‌بندی بر اساس نوع incident (Runbook)
+#	سناریو	شدت	زمان تشخیص	Autoresolve؟
+۱	Lock جامانده	بالا	ثانیه	بله — qm unlock
+۲	Linked clone fail	متوسط	دقیقه	خیر
+۳	Cloud-init fail	بالا	دقیقه	خیر
+۴	Token 403	بالا	ثانیه	بله
+۵	Thin pool پر	بحرانی	دقیقه	بله — snapshot پاک
+۶	Migration fail	متوسط	دقیقه	خیر
+۷	NTP drift	بحرانی (پنهان)	ساعت	بله — chronyc makestep
+۸	pvestatd crash loop	بالا	دقیقه	بله — disable storage
+۹	SSH بین نودها	بالا	ثانیه	خیر
+۱۰	Backup fail	متوسط	دقیقه	خیر
+۱۱	Clone گیر	بالا	دقیقه	بله — kill task
+۱۲	Restore boot fail	بالا	دقیقه	خیر
+۱۳	HA flapping	متوسط	دقیقه	خیر
+۱۴	pveproxy 500	بحرانی	دقیقه	بله — apt --fix-broken
+۱۵	Terraform drift	بالا	ساعت	بله — import/state rm
+۱۶	CPU steal	پایین	ساعت	خیر
+۱۷	cgroup/AppArmor	بالا	ثانیه	بله — unconfined
+۱۸	destroy گیر	پایین	دقیقه	بله — pvesm free
+۱۹	Quorum lost	بحرانی	ثانیه	بله — expected 1 (با احتیاط)
+۲۰	TLS verify	متوسط	ثانیه	بله — CA install
+۲۱	VM خودکار stop	بالا	دقیقه	خیر
+۲۲	Guest agent timeout	متوسط	دقیقه	خیر
+۲۳	apt + Ceph	بحرانی	دقیقه	خیر
+۲۴	Console/SPICE	پایین	ثانیه	بله — restart pveproxy
+سه درس از این ۲۴ سناریو
+
+    ۸۰٪ مشکلات DevOps در Proxmox از پنج ریشه‌اند:
+
+        NTP drift
+
+        Storage/شبکه غیرقابل دسترس
+
+        Lock های جامانده
+
+        پر شدن thin pool
+
+        Permission های API Token
+
+    هر عملیاتی که UPID برمی‌گرداند، async است — همیشه wait_task با check exitstatus == "OK"، نه فقط status == "stopped".
+
+    قبل از هر بلای واقعی، pve_healthcheck (قبلاً نوشتیم) + Monitor درجه ۱ باید روی:
+
+        quorum
+
+        NTP drift
+
+        thin pool
+
+        storage active
+
+        failed tasks در ۲۴ ساعت
+
+        backup freshness
+
+    باید هشدار بدهند — بقیه، اگر تیم آماده باشد، قابل مهار هستند.
+
+اگر بخواهید، می‌توانم برای هر سناریو یک .sh اجرایی بنویسم که در Runbook شما بگذارد و به make وصل شود — یک «runbook قابل اجرا» که DevOps جدید هم بتواند از آن استفاده کند.
+
+بنویس 
+
+
+pve-runbook/
+├── lib/
+│   └── common.sh           # shared functions, colors, exit codes
+├── runbook.sh              # main dispatcher
+├── scripts/
+│   ├── 01-lock.sh
+│   ├── 02-clone.sh
+│   ├── 03-cloudinit.sh
+│   ├── 04-token.sh
+│   ├── 05-thinpool.sh
+│   ├── 06-migrate.sh
+│   ├── 07-ntp.sh
+│   ├── 08-pvestatd.sh
+│   ├── 09-ssh.sh
+│   ├── 10-backup.sh
+│   ├── 11-clone-stuck.sh
+│   ├── 12-restore-boot.sh
+│   ├── 13-ha-flap.sh
+│   ├── 14-proxy-500.sh
+│   ├── 15-tf-drift.sh
+│   ├── 16-cpu-steal.sh
+│   ├── 17-lxc-cgroup.sh
+│   ├── 18-destroy-stuck.sh
+│   ├── 19-quorum.sh
+│   ├── 20-tls.sh
+│   ├── 21-vm-stop.sh
+│   ├── 22-agent.sh
+│   ├── 23-ceph-upgrade.sh
+│   └── 24-console.sh
+├── Makefile
+└── README.md
+
+Each script follows a pattern:
+
+    check mode: read-only diagnostics
+
+    fix mode: apply safe auto-fixes (only for auto-fixable ones)
+
+    Exit codes: 0=healthy, 1=warning, 2=critical, 3=unfixable/unattended
+
+Let me write a shared library first, then the scripts. I need to be careful about:
+
+    Safe defaults (--fix requires confirmation or explicit --yes)
+
+    Idempotent
+
+    Logs
+
+    Dry-run mode
+
+    Notification hooks
+
+Let me be efficient but comprehensive. I'll write the common lib, then all 24 scripts, then the dispatcher and Makefile. Since the user has seen lots of context already, they want the actual working code.
+
+Let me keep each script focused and not too long, but real enough to use. Some will be short (10-20 lines), some longer.
+
+For the "auto-fixable" ones per the table:
+
+    1 (lock): auto-fixable
+
+    4 (token): auto-fixable (add ACL)
+
+    5 (thin pool): auto-fixable (delete old snapshots)
+
+    7 (ntp): auto-fixable (makestep)
+
+    8 (pvestatd): auto-fixable (disable bad storage)
+
+    11 (clone stuck): auto-fixable (kill task)
+
+    14 (pveproxy): auto-fixable (apt fix-broken)
+
+    15 (tf drift): auto-fixable (import/state rm) — but risky, maybe just report
+
+    17 (cgroup): auto-fixable (unconfined)
+
+    18 (destroy stuck): auto-fixable (pvesm free)
+
+    19 (quorum): auto-fixable BUT dangerous — requires explicit flag
+
+    20 (tls): auto-fixable (install CA)
+
+    24 (console): auto-fixable (restart pveproxy)
+
+Let me be thoughtful about what's truly safe to auto-fix vs just diagnose and suggest.
+
+Let me write. I'll make the common lib robust with:
+
+    require_cmd
+
+    log, warn, crit, info
+
+    run with logging
+
+    ask_yes for confirmation
+
+    pve_api wrapper
+
+    Exit code helpers
+
+    Node detection
+
+I need to make sure scripts work standalone (someone SSH's into PVE node and runs) — so they should be runnable on a PVE node.
+
+Let me write this out now. I'll be comprehensive but keep each file tight.
+Runbook اجرایی Proxmox — اسکریپت‌های قابل اجرا
+
+این مجموعه، ۲۴ سناریوی قبل را به اسکریپت‌های قابل اجرا تبدیل می‌کند. هر اسکریپت:
+
+    check — تشخیص فقط‌خواندنی (بی‌خطر در production)
+
+    fix — رفع خودکار امن (فقط برای موارد سبز)
+
+    exit code استاندارد (0=OK, 1=WARN, 2=CRIT, 3=نیاز به دستی)
+
+ساختار پروژه
+text
+
+pve-runbook/
+├── runbook.sh
+├── lib/common.sh
+├── scripts/01-24-*.sh
+├── Makefile
+└── README.md
+
+۱) lib/common.sh — کتابخانهٔ مشترک
+bash
+
+#!/usr/bin/env bash
+# lib/common.sh — کتابخانهٔ مشترک همه اسکریپت‌های runbook
+set -uo pipefail
+
+# رنگ‌ها فقط در TTY
+if [ -t 1 ]; then
+    C_R="\e[31m"; C_Y="\e[33m"; C_G="\e[32m"; C_B="\e[34m"; C_D="\e[2m"; C_N="\e[0m"
+else
+    C_R=""; C_Y=""; C_G=""; C_B=""; C_D=""; C_N=""
+fi
+
+LOG_FILE="${LOG_FILE:-/var/log/pve-runbook.log}"
+DRY_RUN="${DRY_RUN:-0}"
+ASSUME_YES="${ASSUME_YES:-0}"
+ACTION="${ACTION:-check}"   # check | fix
+
+log()   { local m="[$(date +%H:%M:%S)] $*"; echo -e "$m" | tee -a "$LOG_FILE" >&2; }
+info()  { log "${C_B}INFO${C_N}  $*"; }
+ok()    { log "${C_G}OK${C_N}    $*"; }
+warn()  { log "${C_Y}WARN${C_N}  $*"; }
+crit()  { log "${C_R}CRIT${C_N}  $*"; }
+die()   { crit "$*"; exit 2; }
+
+# اجرای دستور با لاگ و احترام به DRY_RUN
+# استفاده: run "توضیح" cmd arg1 arg2
+run() {
+    local desc="$1"; shift
+    if [ "$DRY_RUN" = "1" ]; then
+        echo -e "${C_D}[dry-run]${C_N} $desc: $*" | tee -a "$LOG_FILE" >&2
+        return 0
+    fi
+    log "${C_D}\$ $*${C_N}"
+    if "$@" >>"$LOG_FILE" 2>&1; then
+        return 0
+    else
+        local rc=$?
+        crit "command failed (rc=$rc): $*"
+        return $rc
+    fi
+}
+
+# اجرای دستور shell با لاگ
+run_sh() {
+    local desc="$1" cmd="$2"
+    if [ "$DRY_RUN" = "1" ]; then
+        echo -e "${C_D}[dry-run]${C_N} $desc: $cmd" | tee -a "$LOG_FILE" >&2
+        return 0
+    fi
+    log "${C_D}\$ $cmd${C_N}"
+    if bash -c "$cmd" >>"$LOG_FILE" 2>&1; then
+        return 0
+    else
+        local rc=$?
+        crit "shell command failed (rc=$rc): $cmd"
+        return $rc
+    fi
+}
+
+# درخواست تأیید برای عملیات مخرب
+# استفاده: confirm "حذف snapshot ها" || exit 0
+confirm() {
+    local msg="$1"
+    if [ "$ASSUME_YES" = "1" ]; then
+        warn "auto-confirmed: $msg (ASSUME_YES=1)"
+        return 0
+    fi
+    if [ "$DRY_RUN" = "1" ]; then
+        info "would ask: $msg"
+        return 0
+    fi
+    read -r -p "$(echo -e "${C_Y}?${C_N} $msg [y/N] ")" ans
+    case "$ans" in
+        y|Y|yes|YES) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+require_cmd() {
+    command -v "$1" >/dev/null 2>&1 || die "required command missing: $1"
+}
+
+# اتصال به API PVE با توکن از env
+# استفاده: pve_api GET /nodes
+pve_api() {
+    local method="${1:-GET}" path="${2:-/version}" data="${3:-}"
+    : "${PVE_HOST:?PVE_HOST env var required (e.g. 10.0.0.11)}"
+    : "${PVE_USER:?PVE_USER required (e.g. automation@pve)}"
+    : "${PVE_TOKEN_NAME:?PVE_TOKEN_NAME required}"
+    : "${PVE_TOKEN:?PVE_TOKEN required}"
+    local curl_args=(-sk -X "$method" -H "Authorization: PVEAPIToken=${PVE_USER}!${PVE_TOKEN_NAME}=${PVE_TOKEN}")
+    [ -n "$data" ] && curl_args+=(-d "$data")
+    curl "${curl_args[@]}" "https://${PVE_HOST}:8006/api2/json${path}"
+}
+
+# اجرای دستور روی نود محلی (این اسکریپت‌ها باید روی نود PVE اجرا شوند)
+assert_on_pve_node() {
+    if ! command -v qm >/dev/null 2>&1 || ! command -v pvecm >/dev/null 2>&1; then
+        die "این اسکریپت باید روی یک نود Proxmox VE اجرا شود"
+    fi
+}
+
+# عنوان و start/end banner
+banner() {
+    echo -e "${C_B}━━━ $* ━━━${C_N}" | tee -a "$LOG_FILE" >&2
+}
+
+# parse common args
+parse_args() {
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            check|fix)        ACTION="$1" ;;
+            --dry-run)        DRY_RUN=1 ;;
+            --yes|-y)         ASSUME_YES=1 ;;
+            --help|-h)        usage; exit 0 ;;
+            *)                EXTRA_ARGS+=("$1") ;;
+        esac
+        shift
+    done
+    export ACTION DRY_RUN ASSUME_YES
+}
+
+EXTRA_ARGS=()
+
+۲) runbook.sh — Dispatcher اصلی
+bash
+
+#!/usr/bin/env bash
+# runbook.sh — دیسپچر برای همه ۲۴ اسکریپت
+# استفاده: ./runbook.sh <scenario> [check|fix] [--dry-run] [--yes]
+set -uo pipefail
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=lib/common.sh
+source "$HERE/lib/common.sh"
+
+usage() {
+    cat <<EOF
+Proxmox VE Runbook Dispatcher
+
+Usage:
+  ./runbook.sh <command> [action] [options]
+
+Actions:
+  check    (default) فقط تشخیص، بدون تغییر
+  fix      رفع خودکار امن (اگر پیاده‌سازی شده)
+
+Options:
+  --dry-run    نشان بده چه کاری می‌شود، انجام نده
+  --yes, -y    همه تأییدها را خودکار بزن
+
+Commands (scenario):
+   1  lock           VM lock جامانده
+   2  clone          clone شکست‌خورده
+   3  cloudinit      cloud-init کار نمی‌کند
+   4  token          API Token 403
+   5  thinpool       thin pool پر
+   6  migrate        migration شکست‌خورده
+   7  ntp            NTP drift
+   8  pvestatd       crash loop pvestatd
+   9  ssh            SSH بین نودها
+  10  backup         backup شکست‌خورده
+  11  clone-stuck    clone گیر کرده
+  12  restore-boot   بعد از restore بوت نمی‌شود
+  13  ha-flap        HA flapping
+  14  proxy-500      pveproxy 500
+  15  tf-drift       Terraform drift
+  16  cpu-steal      CPU steal بالا
+  17  lxc-cgroup     cgroup/AppArmor در CT
+  18  destroy-stuck  destroy گیر کرده
+  19  quorum         quorum lost (خطرناک)
+  20  tls            TLS verify
+  21  vm-stop        VM بی‌دلیل stop
+  22  agent          guest agent timeout
+  23  ceph-upgrade   apt + Ceph
+  24  console        SPICE/console
+
+Examples:
+  ./runbook.sh 1 check
+  ./runbook.sh lock check --dry-run
+  ./runbook.sh 5 fix --yes
+  ./runbook.sh 1 fix          # پرامپت تأیید می‌دهد
+
+Exit codes: 0=OK, 1=WARN, 2=CRIT, 3=نیاز به دستی
+EOF
+}
+
+[ $# -lt 1 ] && { usage; exit 1; }
+
+case "$1" in
+    --help|-h) usage; exit 0 ;;
+esac
+
+SCEN="$1"; shift
+
+# نگاشت شماره به فایل
+declare -A MAP=(
+    [1]=01-lock [lock]=01-lock
+    [2]=02-clone [clone]=02-clone
+    [3]=03-cloudinit [cloudinit]=03-cloudinit
+    [4]=04-token [token]=04-token
+    [5]=05-thinpool [thinpool]=05-thinpool
+    [6]=06-migrate [migrate]=06-migrate
+    [7]=07-ntp [ntp]=07-ntp
+    [8]=08-pvestatd [pvestatd]=08-pvestatd
+    [9]=09-ssh [ssh]=09-ssh
+    [10]=10-backup [backup]=10-backup
+    [11]=11-clone-stuck [clone-stuck]=11-clone-stuck
+    [12]=12-restore-boot [restore-boot]=12-restore-boot
+    [13]=13-ha-flap [ha-flap]=13-ha-flap
+    [14]=14-proxy-500 [proxy-500]=14-proxy-500
+    [15]=15-tf-drift [tf-drift]=15-tf-drift
+    [16]=16-cpu-steal [cpu-steal]=16-cpu-steal
+    [17]=17-lxc-cgroup [lxc-cgroup]=17-lxc-cgroup
+    [18]=18-destroy-stuck [destroy-stuck]=18-destroy-stuck
+    [19]=19-quorum [quorum]=19-quorum
+    [20]=20-tls [tls]=20-tls
+    [21]=21-vm-stop [vm-stop]=21-vm-stop
+    [22]=22-agent [agent]=22-agent
+    [23]=23-ceph-upgrade [ceph-upgrade]=23-ceph-upgrade
+    [24]=24-console [console]=24-console
+)
+
+TARGET="${MAP[$SCEN]:-}"
+[ -z "$TARGET" ] && { crit "scenario not found: $SCEN"; usage; exit 1; }
+
+SCRIPT="$HERE/scripts/${TARGET}.sh"
+[ -x "$SCRIPT" ] || { crit "script not found or not executable: $SCRIPT"; exit 1; }
+
+exec "$SCRIPT" "$@"
+
+۳) اسکریپت‌های سناریو
+scripts/01-lock.sh — Lock جامانده
+bash
+
+#!/usr/bin/env bash
+set -uo pipefail
+source "$(dirname "$0")/../lib/common.sh"
+parse_args "$@"; assert_on_pve_node
+banner "01 — VM Lock جامانده"
+
+RC=0
+# پیدا کردن VMهای locked
+for vmid in $(qm list | awk 'NR>1{print $1}'); do
+    lock="$(qm config "$vmid" 2>/dev/null | grep '^lock:' | awk '{print $2}')"
+    [ -z "$lock" ] && continue
+
+    warn "vmid=$vmid locked by '$lock'"
+    RC=1
+
+    if [ "$ACTION" = "fix" ]; then
+        # چک: تسکی با این vmid در حال اجراست؟
+        running="$(pvesh get "/nodes/$(hostname -s)/tasks" --limit 200 --output-format json 2>/dev/null \
+            | python3 -c "import sys,json; print(sum(1 for t in json.load(sys.stdin) if t.get('status')=='running' and str(t.get('id'))=='$vmid'))" 2>/dev/null || echo 0)"
+        if [ "$running" -gt 0 ]; then
+            crit "vmid=$vmid has RUNNING task — NOT unlocking (could corrupt)"
+            continue
+        fi
+        if confirm "unlock vmid=$vmid (lock=$lock)"; then
+            if run "unlock $vmid" qm unlock "$vmid"; then
+                ok "vmid=$vmid unlocked"
+                RC=0
+            fi
+        fi
+    fi
+done
+
+[ $RC -eq 0 ] && ok "no stale locks"
+exit $RC
+
+scripts/02-clone.sh — Clone شکست‌خورده
+bash
+
+#!/usr/bin/env bash
+set -uo pipefail
+source "$(dirname "$0")/../lib/common.sh"
+parse_args "$@"; assert_on_pve_node
+banner "02 — Clone / Linked Clone شکست‌خورده"
+
+info "نکته: این اسکریپت فقط تشخیص می‌دهد. رفع، نیاز به تصمیم شما دارد."
+info "برای clone با full copy: qm clone <tmpl> <newid> --full 1 --storage <store>"
+
+# چک storage های template
+info "template ها و storage آن‌ها:"
+qm list 2>/dev/null | awk 'NR>1 && $3=="stopped"' | while read -r vmid name status rest; do
+    tmpl="$(qm config "$vmid" 2>/dev/null | grep -E '^template:' | awk '{print $2}')"
+    if [ "$tmpl" = "1" ]; then
+        scsi="$(qm config "$vmid" 2>/dev/null | grep -E '^(scsi|virtio|sata)0:' | head -1)"
+        echo "  vmid=$vmid name=$name  $scsi"
+    fi
+done
+
+# چک storage هایی که linked clone پشتیبانی می‌کنند
+info "storage های قابل linked-clone (lvmthin, zfspool, rbd):"
+pvesm status -format yaml 2>/dev/null | awk '/^- storage:/{s=$3} /^  type:/{t=$2; if(t ~ /lvmthin|zfspool|rbd/) print "  "s" type="t}'
+
+info "storage های غیرقابل linked-clone:"
+pvesm status -format yaml 2>/dev/null | awk '/^- storage:/{s=$3} /^  type:/{t=$2; if(t ~ /^(lvm|dir|nfs|cifs)$/) print "  "s" type="t}'
+
+warn "برای clone از lvm/dir/nfs، همیشه از --full 1 استفاده کنید"
+exit 1
+
+scripts/03-cloudinit.sh — Cloud-init
+bash
+
+#!/usr/bin/env bash
+set -uo pipefail
+source "$(dirname "$0")/../lib/common.sh"
+parse_args "$@"; assert_on_pve_node
+banner "03 — Cloud-init اعمال نمی‌شود"
+
+VMID="${EXTRA_ARGS[0]:-}"
+[ -z "$VMID" ] && die "usage: $0 <vmid> [check|fix]"
+
+cfg="$(qm config "$VMID" 2>/dev/null)" || die "vmid=$VMID not found"
+RC=0
+
+# چک: ide2 به cloudinit متصل است؟
+echo "$cfg" | grep -qE '^ide2:.*cloudinit' \
+    && ok "cloudinit drive متصل است (ide2)" \
+    || { crit "ide2 به cloudinit متصل نیست"; RC=2; }
+
+# چک: ipconfig0 دارد؟
+echo "$cfg" | grep -q '^ipconfig0:' && ok "ipconfig0 تنظیم است" || { warn "ipconfig0 ندارد"; RC=1; }
+
+# چک: ciuser/cipassword یا sshkeys؟
+if echo "$cfg" | grep -qE '^(cipassword|sshkeys):'; then
+    ok "credentials تنظیم است"
+else
+    warn "نه ciuser/sshkeys، نه cipassword"
+    RC=1
+fi
+
+# چک: qemu-guest-agent
+agent_enabled="$(echo "$cfg" | grep '^agent:' | awk '{print $2}' | cut -d, -f1)"
+if [ "$agent_enabled" = "1" ]; then
+    if qm agent "$VMID" ping >/dev/null 2>&1; then
+        ok "guest agent پاسخ می‌دهد"
+    else
+        warn "agent:1 در config، ولی guest agent پاسخ نمی‌دهد (داخل VM نصب نیست؟)"
+        RC=1
+    fi
+fi
+
+if [ "$ACTION" = "fix" ]; then
+    if confirm "اجرای qm cloudinit update + reset روی vmid=$VMID"; then
+        if ! echo "$cfg" | grep -qE '^ide2:.*cloudinit'; then
+            # باید storage template بشناسیم — default local
+            run "attach cloudinit" qm set "$VMID" --ide2 local:cloudinit
+        fi
+        run "cloudinit update" qm cloudinit update "$VMID"
+        run "reset vm" qm reset "$VMID"
+        ok "cloud-init بازسازی شد — داخل VM: cloud-init status --long"
+    fi
+fi
+
+exit $RC
+
+scripts/04-token.sh — API Token 403
+bash
+
+#!/usr/bin/env bash
+set -uo pipefail
+source "$(dirname "$0")/../lib/common.sh"
+parse_args "$@"
+banner "04 — API Token 403 / Permission"
+
+: "${PVE_USER:?PVE_USER required (e.g. automation@pve)}"
+: "${PVE_TOKEN_NAME:?PVE_TOKEN_NAME required}"
+: "${PVE_TOKEN:?PVE_TOKEN required}"
+
+# چک اتصال
+resp="$(pve_api GET /version 2>&1)"
+if echo "$resp" | grep -q '"version"'; then
+    ok "token احراز هویت را قبول می‌کند"
+else
+    crit "token معتبر نیست: $resp"
+    exit 2
+fi
+
+# چک privsep
+info "لیست توکن‌ها:"
+pveum token list "$PVE_USER" 2>/dev/null || true
+
+# چک ACL مستقیم روی توکن
+info "ACL فعلی:"
+pveum acl list 2>/dev/null | grep -E "(token|$PVE_USER)" || info "هیچ ACL برای $PVE_USER"
+
+# پیشنهاد ACL
+warn "اگر privsep=1 است، توکن به ACL مستقیم نیاز دارد:"
+echo "  pveum acl modify /vms --tokens '${PVE_USER}!${PVE_TOKEN_NAME}' --roles PVEVMAdmin"
+echo "  pveum acl modify /storage --tokens '${PVE_USER}!${PVE_TOKEN_NAME}' --roles PVEDatastoreUser"
+
+if [ "$ACTION" = "fix" ]; then
+    if confirm "دادن ACL به PVEVMAdmin روی /vms و /storage"; then
+        run_sh "acl vms"  "pveum acl modify /vms --tokens '${PVE_USER}!${PVE_TOKEN_NAME}' --roles PVEVMAdmin"  || true
+        run_sh "acl stor" "pveum acl modify /storage --tokens '${PVE_USER}!${PVE_TOKEN_NAME}' --roles PVEDatastoreUser" || true
+        run_sh "acl pool" "pveum acl modify /pool --tokens '${PVE_USER}!${PVE_TOKEN_NAME}' --roles PVEAdmin" || true
+        ok "ACL داده شد — تست کنید"
+    fi
+fi
+
+# تست: می‌تواند VM بسازد؟
+resp="$(pve_api GET /nodes 2>&1)"
+if echo "$resp" | grep -q '"data"'; then
+    ok "read access OK"
+    exit 0
+else
+    crit "read access هنوز نمی‌دهد"
+    exit 2
+fi
+
+scripts/05-thinpool.sh — Thin Pool پر
+bash
+
+#!/usr/bin/env bash
+set -uo pipefail
+source "$(dirname "$0")/../lib/common.sh"
+parse_args "$@"; assert_on_pve_node
+banner "05 — Thin Pool پر"
+
+THIN_WARN="${THIN_WARN:-75}"
+THIN_CRIT="${THIN_CRIT:-90}"
+RC=0
+
+# پیدا کردن pool ها
+while read -r vg lv pct; do
+    [ -z "$pct" ] && continue
+    pct_int="${pct%.*}"
+    if [ "$pct_int" -ge "$THIN_CRIT" ]; then
+        crit "thin pool $vg/$lv — ${pct}% used"
+        RC=2
+    elif [ "$pct_int" -ge "$THIN_WARN" ]; then
+        warn "thin pool $vg/$lv — ${pct}% used"
+        [ $RC -lt 1 ] && RC=1
+    else
+        ok "thin pool $vg/$lv — ${pct}% used"
+    fi
+done < <(lvs --noheadings -o vg_name,lv_name,data_percent 2>/dev/null | awk '$3!=""')
+
+# بزرگ‌ترین مصرف‌کننده‌ها
+info "top-10 VM disk on thin storage:"
+lvs --noheadings -o lv_name,lv_size,data_percent 2>/dev/null \
+    | grep '^  vm-' \
+    | sort -k2 -h -r \
+    | head -10
+
+# snapshot های قدیمی
+info "snapshot های موجود (که ممکن است فضا مصرف کنند):"
+for vmid in $(qm list | awk 'NR>1{print $1}'); do
+    snaps="$(qm listsnapshot "$vmid" 2>/dev/null | grep -v 'current' | grep -v 'You have' | wc -l)"
+    [ "$snaps" -gt 0 ] && echo "  vmid=$vmid — $snaps snapshot(s)"
+done
+
+if [ "$ACTION" = "fix" ] && [ $RC -ge 1 ]; then
+    warn "این عملیات امن است فقط اگر snapshot های قدیمی را می‌شناسید"
+    if confirm "حذف snapshot های قدیمی‌تر از ۳۰ روز؟ (لطفاً قبل از تأیید بررسی کنید)"; then
+        # این‌جا فقط پیشنهاد می‌دهیم، حذف خودکار انجام نمی‌دهیم — danger
+        info "برای حذف دستی: qm delsnapshot <vmid> <snapname>"
+        info "یا بزرگ‌کردن: lvextend -L +50G /dev/<vg>/<lv>"
+    fi
+fi
+
+if [ $RC -ge 1 ]; then
+    warn "راه‌حل فوری:"
+    echo "  1) پاک‌سازی snapshot ها:    qm delsnapshot <vmid> <snap>"
+    echo "  2) بزرگ کردن pool:          lvextend -L +50G /dev/pve/data"
+    echo "  3) انتقال VM:               qm move-disk <vmid> scsi0 <other-storage> --delete 1"
+fi
+
+exit $RC
+
+scripts/06-migrate.sh — Migration
+bash
+
+#!/usr/bin/env bash
+set -uo pipefail
+source "$(dirname "$0")/../lib/common.sh"
+parse_args "$@"; assert_on_pve_node
+banner "06 — Migration شکست‌خورده"
+
+RC=0
+# MTU
+info "MTU همه اینترفیس‌ها:"
+ip -br link show | awk '{print "  "$1" "}' | while read -r i; do
+    mtu="$(cat /sys/class/net/${i// /}/mtu 2>/dev/null)"
+    [ -n "$mtu" ] && echo "  $i mtu=$mtu"
+done | sort -u
+
+# نودهای online
+info "نودهای کلاستر:"
+pvecm nodes 2>/dev/null | awk 'NR>1{print "  "$0}'
+
+# تست MTU با هر نود
+for node in $(pvecm nodes 2>/dev/null | awk 'NR>1 && $4=="online"{print $3}' | grep -v "$(hostname -s)"); do
+    ip="$(grep -E "\s$node(\.|\s)" /etc/hosts | awk '{print $1}' | head -1)"
+    [ -z "$ip" ] && continue
+    if ping -c1 -W2 -M do -s 8972 "$ip" >/dev/null 2>&1; then
+        ok "MTU 9000 به $node OK"
+    else
+        warn "MTU 9000 به $node FAILED (احتمالاً MTU ناهماهنگ)"
+        RC=1
+    fi
+done
+
+# storage های مشترک
+info "storage های مشترک (shared):"
+pvesm status -format yaml 2>/dev/null | awk '/^- storage:/{s=$3} /^  shared:/{if($2=="1") print "  "s}'
+
+# تسک‌های migration اخیر
+info "۵ تسک migration اخیر:"
+pvesh get "/nodes/$(hostname -s)/tasks" --limit 200 --output-format yaml 2>/dev/null \
+    | grep -B2 -A2 "type: qmigrate" | tail -20
+
+if [ $RC -ge 1 ]; then
+    warn "راه‌حل:"
+    echo "  qm migrate <vmid> <target> --online --with-local-disks --bwlimit 500000"
+    echo "  اگر PCI passthrough دارد: shutdown + migrate + start (online پشتیبانی نمی‌شود)"
+fi
+
+exit $RC
+
+scripts/07-ntp.sh — NTP Drift
+bash
+
+#!/usr/bin/env bash
+set -uo pipefail
+source "$(dirname "$0")/../lib/common.sh"
+parse_args "$@"; assert_on_pve_node
+banner "07 — NTP Drift"
+
+MAX_OFFSET="${MAX_OFFSET:-1.0}"
+RC=0
+
+# timedatectl
+sync="$(timedatectl show -p NTPSynchronized --value 2>/dev/null)"
+if [ "$sync" = "yes" ]; then
+    ok "NTP synchronized"
+else
+    crit "NTP NOT synchronized"
+    RC=2
+fi
+
+# chrony tracking
+if command -v chronyc >/dev/null 2>&1; then
+    info "chronyc tracking:"
+    chronyc tracking 2>/dev/null | sed 's/^/  /'
+
+    offset="$(chronyc tracking 2>/dev/null | awk -F': *' '/System time/{print $2}' | awk '{print $1}')"
+    if [ -n "$offset" ]; then
+        abs="$(echo "$offset" | awk '{v=$1; if(v<0) v=-v; print v}')"
+        if awk -v a="$abs" -v m="$MAX_OFFSET" 'BEGIN{exit !(a>m)}'; then
+            warn "offset ${offset}s > ${MAX_OFFSET}s"
+            [ $RC -lt 1 ] && RC=1
+        else
+            ok "offset ${offset}s <= ${MAX_OFFSET}s"
+        fi
+    fi
+fi
+
+if [ "$ACTION" = "fix" ]; then
+    info "restart chronyd + makestep"
+    if confirm "restart chronyd و اجرای makestep"; then
+        run_sh "restart chronyd" "systemctl restart chronyd" || true
+        sleep 2
+        if command -v chronyc >/dev/null 2>&1; then
+            run_sh "makestep" "chronyc makestep" || true
+        fi
+        # چک مجدد
+        sleep 2
+        if timedatectl show -p NTPSynchronized --value | grep -q yes; then
+            ok "NTP همگام شد"
+            RC=0
+        else
+            crit "هنوز همگام نشده — NTP server را چک کنید"
+        fi
+    fi
+fi
+
+# منابع NTP
+info "chronyc sources:"
+chronyc sources -v 2>/dev/null | head -10 | sed 's/^/  /'
+
+exit $RC
+
+scripts/08-pvestatd.sh — Crash Loop
+bash
+
+#!/usr/bin/env bash
+set -uo pipefail
+source "$(dirname "$0")/../lib/common.sh"
+parse_args "$@"; assert_on_pve_node
+banner "08 — pvestatd crash loop"
+
+RC=0
+
+# وضعیت
+if systemctl is-active --quiet pvestatd; then
+    ok "pvestatd active"
+else
+    crit "pvestatd down"
+    RC=2
+fi
+
+# تعداد restart در ۱۰ دقیقه اخیر
+restarts="$(journalctl -u pvestatd --since "10 min ago" 2>/dev/null | grep -c 'Started\|Restarting')"
+[ "$restarts" -gt 3 ] && { warn "pvestatd $restarts بار در ۱۰ دقیقه restart شده"; RC=1; }
+
+# storage ها
+info "وضعیت storage:"
+pvesm status 2>/dev/null | sed 's/^/  /'
+
+# پیدا کردن storage معیوب
+bad="$(pvesm status 2>/dev/null | awk 'NR>1 && $3!="active"{print $1}')"
+if [ -n "$bad" ]; then
+    crit "storage معیوب: $bad"
+    RC=2
+
+    if [ "$ACTION" = "fix" ]; then
+        for s in $bad; do
+            if confirm "disable storage '$s' در storage.cfg (موقت)"; then
+                run_sh "disable $s" "sed -i '/^\\\\s*\\\$/!b; /^storage:[[:space:]]*$s/!b' /etc/pve/storage.cfg"  # placeholder
+                # روش امن: استفاده از pvesm set
+                run_sh "pvesm set $s" "pvesm set $s --disable 1" || true
+            fi
+        done
+        run_sh "restart pvestatd" "systemctl restart pvestatd" || true
+        sleep 2
+        systemctl is-active --quiet pvestatd && { ok "pvestatd پایدار شد"; RC=0; }
+    fi
+fi
+
+# لاگ‌های اخیر
+info "آخرین ۱۰ خط لاگ pvestatd:"
+journalctl -u pvestatd -n 10 --no-pager 2>/dev/null | sed 's/^/  /'
+
+exit $RC
+
+scripts/09-ssh.sh — SSH بین نودها
+bash
+
+#!/usr/bin/env bash
+set -uo pipefail
+source "$(dirname "$0")/../lib/common.sh"
+parse_args "$@"; assert_on_pve_node
+banner "09 — SSH بین نودها"
+
+RC=0
+for node in $(pvecm nodes 2>/dev/null | awk 'NR>1{print $3}'); do
+    [ "$node" = "$(hostname -s)" ] && continue
+    info "تست SSH به $node..."
+    if ssh -o BatchMode=yes -o ConnectTimeout=5 -o StrictHostKeyChecking=no "root@$node" hostname >/dev/null 2>&1; then
+        ok "SSH به $node OK"
+    else
+        crit "SSH به $node FAILED"
+        RC=2
+    fi
+done
+
+if [ "$ACTION" = "fix" ]; then
+    if confirm "pvecm updatecerts --force + پاک کردن known_hosts قدیمی"; then
+        run "updatecerts" pvecm updatecerts --force || true
+        for node in $(pvecm nodes 2>/dev/null | awk 'NR>1{print $3}'); do
+            [ "$node" = "$(hostname -s)" ] && continue
+            run_sh "ssh-keygen -R $node" "ssh-keygen -R $node" || true
+        done
+        ok "تازه‌سازی شد — تست مجدد کنید"
+    fi
+fi
+
+# نمایش کلیدهای authorized
+info "کلیدهای authorized کلاستر:"
+wc -l < /etc/pve/priv/authorized_keys 2>/dev/null | sed 's/^/  lines=/'
+
+exit $RC
+
+scripts/10-backup.sh — Backup شکست‌خورده
+bash
+
+#!/usr/bin/env bash
+set -uo pipefail
+source "$(dirname "$0")/../lib/common.sh"
+parse_args "$@"; assert_on_pve_node
+banner "10 — Backup شکست‌خورده"
+
+RC=0
+# آخرین ۱۰ تسک vzdump
+info "۱۰ تسک vzdump اخیر:"
+pvesh get "/nodes/$(hostname -s)/tasks" --limit 300 --output-format json 2>/dev/null \
+    | python3 -c "
+import sys,json,time
+for t in json.load(sys.stdin):
+    if t.get('type')!='vzdump': continue
+    st=t.get('status'); es=t.get('exitstatus','')
+    ts=time.strftime('%Y-%m-%d %H:%M', time.localtime(t.get('starttime',0)))
+    mark='✓' if es=='OK' else ('⚠' if 'WARN' in es else '✗')
+    print(f'  {mark} {ts} vmid={t.get(\"id\",\"?\")} status={st} exit={es[:60]}')
+    if es!='OK' and 'WARN' not in es:
+        sys.exit(0 if False else 1)
+" || RC=1
+
+# چک: storage های backup سالم؟
+info "storage با محتوای backup:"
+pvesm status -format yaml 2>/dev/null | awk '
+    /^- storage:/{s=$3}
+    /^  content:/{if($2 ~ /backup/) print "  "s" content="$2}
+    /^  active:/{a=$2}
+' | while read -r line; do
+    s="$(echo "$line" | awk '{print $1}')"
+    active="$(pvesm status -format yaml 2>/dev/null | awk -v s="$s" '/^- storage:/{cur=$3} /^  active:/{if(cur==s) print $2}')"
+    [ "$active" != "1" ] && warn "$s inactive" || ok "$s active"
+done
+
+# چک: prune تنظیم شده؟
+info "prune-backups در jobs:"
+grep -E "prune-backups" /etc/pve/jobs.cfg 2>/dev/null | sed 's/^/  /' || warn "prune-backups تنظیم نشده — فضا پر می‌شود"
+
+# بکاپ های قدیمی
+info "قدیمی‌ترین بکاپ‌ها در storage backup:"
+for s in $(pvesm status -format yaml 2>/dev/null | awk '/^- storage:/{print $3}'); do
+    content="$(pvesm status -format yaml 2>/dev/null | awk -v s="$s" '/^- storage:/{cur=$3} /^  content:/{if(cur==s) print $2}')"
+    if echo "$content" | grep -q backup; then
+        pvesm list "$s" --content backup 2>/dev/null | head -5 | sed "s/^/  $s /"
+    fi
+done
+
+[ $RC -eq 0 ] && ok "هیچ backup failed اخیر یافت نشد"
+exit $RC
+
+scripts/11-clone-stuck.sh — Clone گیر کرده
+bash
+
+#!/usr/bin/env bash
+set -uo pipefail
+source "$(dirname "$0")/../lib/common.sh"
+parse_args "$@"; assert_on_pve_node
+banner "11 — Clone گیر کرده"
+
+RC=0
+# تسک‌های قفل‌شده در حال اجرا
+info "تسک‌های in-progress:"
+pvesh get "/nodes/$(hostname -s)/tasks" --limit 100 --output-format json 2>/dev/null \
+    | python3 -c "
+import sys,json,time
+now=time.time()
+for t in json.load(sys.stdin):
+    if t.get('status')!='running': continue
+    age=now-t.get('starttime',now)
+    if age>300:
+        print(f'  STUCK {t.get(\"upid\")[:60]} age={int(age)}s type={t.get(\"type\")}')
+"
+
+stuck_ck="$(pvesh get "/nodes/$(hostname -s)/tasks" --limit 100 --output-format json 2>/dev/null \
+    | python3 -c "
+import sys,json,time
+now=time.time()
+for t in json.load(sys.stdin):
+    if t.get('status')=='running' and now-t.get('starttime',now)>300:
+        print(t['upid'])
+" | wc -l)"
+
+[ "$stuck_ck" -gt 0 ] && { warn "$stuck_ck تسک بیش از ۵ دقیقه در حال اجرا"; RC=1; }
+
+if [ "$ACTION" = "fix" ] && [ $RC -ge 1 ]; then
+    # نمایش لاگ آخرین تسک
+    last_upid="$(pvesh get "/nodes/$(hostname -s)/tasks" --limit 1 --output-format yaml 2>/dev/null | grep upid | head -1 | awk '{print $2}')"
+    if [ -n "$last_upid" ]; then
+        warn "آخرین لاگ تسک $last_upid:"
+        pvesh get "/nodes/$(hostname -s)/tasks/$last_upid/log" --limit 50 2>/dev/null | sed 's/^/  /'
+    fi
+
+    if confirm "لغو تسک گیرکرده (cancel)؟"; then
+        # پیدا کردن و kill کردن پروسه
+        for upid in $(pvesh get "/nodes/$(hostname -s)/tasks" --limit 100 --output-format json 2>/dev/null \
+            | python3 -c "
+import sys,json,time
+now=time.time()
+for t in json.load(sys.stdin):
+    if t.get('status')=='running' and now-t.get('starttime',now)>300:
+        print(t['upid'])
+"); do
+            run_sh "cancel task" "pvesh delete /nodes/$(hostname -s)/tasks/$upid" || true
+        done
+        ok "لغو شد — ممکن است نیاز به qm unlock باشد"
+    fi
+fi
+
+exit $RC
+
+scripts/12-restore-boot.sh — بعد از Restore بوت نمی‌شود
+bash
+
+#!/usr/bin/env bash
+set -uo pipefail
+source "$(dirname "$0")/../lib/common.sh"
+parse_args "$@"; assert_on_pve_node
+banner "12 — بعد از restore بوت نمی‌شود"
+
+VMID="${EXTRA_ARGS[0]:-}"
+[ -z "$VMID" ] && die "usage: $0 <vmid> [check|fix]"
+
+cfg="$(qm config "$VMID" 2>/dev/null)" || die "vmid=$VMID not found"
+
+info "کانفیگ فعلی (مهم‌ها):"
+echo "$cfg" | grep -E "^(boot|scsi|virtio|sata|ide|bios|efidisk)" | sed 's/^/  /'
+
+RC=0
+# آیا boot order تنظیم است؟
+boot="$(echo "$cfg" | grep '^boot:' | cut -d: -f2 | tr -d ' ')"
+if [ -z "$boot" ]; then
+    warn "boot order تنظیم نشده"
+    RC=1
+fi
+
+# آیا دیسک بوت وجود دارد؟
+boot_disk="$(echo "$boot" | sed 's/.*order=//' | cut -d, -f1)"
+if [ -z "$boot_disk" ]; then
+    warn "order= خالی است"
+    RC=1
+else
+    if ! echo "$cfg" | grep -q "^${boot_disk}:"; then
+        crit "boot disk '$boot_disk' در config وجود ندارد"
+        RC=2
+    else
+        ok "boot disk $boot_disk موجود است"
+    fi
+fi
+
+# BIOS / EFI
+bios="$(echo "$cfg" | grep '^bios:' | awk '{print $2}')"
+efi="$(echo "$cfg" | grep '^efidisk0:' | head -1)"
+if [ "$bios" = "ovmf" ] && [ -z "$efi" ]; then
+    crit "bios=ovmf ولی efidisk0 موجود نیست"
+    RC=2
+fi
+
+if [ "$ACTION" = "fix" ] && [ $RC -ge 1 ]; then
+    info "پیشنهاد رفع (خودکار اجرا نمی‌شود چون وابسته به backup است):"
+    echo "  qm set $VMID --boot order=scsi0"
+    echo "  qm set $VMID --scsi0 <storage>:vm-$VMID-disk-0"
+    echo "  qm start $VMID"
+    if confirm "بررسی log کنسول VM"; then
+        info "بعد از start: qm terminal $VMID یا pvesh get /nodes/$(hostname -s)/qemu/$VMID/status/current"
+    fi
+fi
+
+exit $RC
+
+scripts/13-ha-flap.sh — HA Flapping
+bash
+
+#!/usr/bin/env bash
+set -uo pipefail
+source "$(dirname "$0")/../lib/common.sh"
+parse_args "$@"; assert_on_pve_node
+banner "13 — HA Flapping"
+
+RC=0
+# وضعیت HA
+info "HA manager status:"
+ha-manager status 2>/dev/null | sed 's/^/  /'
+
+# لاگ crm در ۱ ساعت اخیر — تعداد migration
+migr="$(journalctl -u pve-ha-crm --since "1 hour ago" 2>/dev/null | grep -c 'migrate\|fence' || true)"
+[ "$migr" -gt 3 ] && { warn "$migr رخداد migrate/fence در ۱ ساعت — احتمالاً flapping"; RC=1; }
+
+# Corosync
+if command -v corosync-cfgtool >/dev/null 2>&1; then
+    if corosync-cfgtool -s 2>&1 | grep -qiE "FAULTY|LINK DOWN"; then
+        crit "corosync ring fault"
+        RC=2
+    else
+        ok "corosync rings healthy"
+    fi
+fi
+
+# نودهای quorate
+if pvecm status 2>/dev/null | grep -q "Quorate:.*Yes"; then
+    ok "quorum OK"
+else
+    crit "no quorum"
+    RC=2
+fi
+
+# خروجی نمونه از VMهای HA
+info "VMهای تحت HA:"
+ha-manager config 2>/dev/null | grep '^vm:\|^ct:' | sed 's/^/  /'
+
+if [ $RC -ge 1 ]; then
+    warn "پیشنهاد: موقتاً VM را از HA خارج کنید:"
+    echo "  ha-manager set vm:<vmid> --state disabled"
+    echo "  # سپس ریشه (شبکه/storage) را حل کنید"
+fi
+
+exit $RC
+
+scripts/14-proxy-500.sh — pveproxy 500
+bash
+
+#!/usr/bin/env bash
+set -uo pipefail
+source "$(dirname "$0")/../lib/common.sh"
+parse_args "$@"; assert_on_pve_node
+banner "14 — pveproxy 500"
+
+RC=0
+
+# وضعیت سرویس‌ها
+for s in pveproxy pvedaemon pvestatd; do
+    if systemctl is-active --quiet "$s"; then
+        ok "$s active"
+    else
+        crit "$s down"
+        RC=2
+    fi
+done
+
+# بسته‌های نیمه‌کاره
+broken="$(dpkg -l 2>/dev/null | awk '$1 ~ /^i[^i]/ {print $2}')"
+if [ -n "$broken" ]; then
+    warn "بسته‌های نیمه‌نصب: $broken"
+    RC=1
+fi
+
+# held packages
+held="$(apt-mark showhold 2>/dev/null)"
+[ -n "$held" ] && warn "بسته‌های held: $held"
+
+# pve-manager version
+info "pve-manager:"
+dpkg -l pve-manager 2>/dev/null | tail -1
+
+# لاگ‌های اخیر
+info "آخرین ۱۰ خط pveproxy:"
+journalctl -u pveproxy -n 10 --no-pager 2>/dev/null | sed 's/^/  /'
+
+if [ "$ACTION" = "fix" ]; then
+    if confirm "اجرای apt --fix-broken install و restart سرویس‌ها"; then
+        run_sh "apt update" "apt update -qq" || true
+        run_sh "fix-broken" "apt --fix-broken install -y" || true
+        run "restart pveproxy" systemctl restart pveproxy || true
+        run "restart pvedaemon" systemctl restart pvedaemon || true
+        ok "تست کنید: curl -k https://localhost:8006/"
+    fi
+fi
+
+exit $RC
+
+scripts/15-tf-drift.sh — Terraform Drift
+bash
+
+#!/usr/bin/env bash
+set -uo pipefail
+source "$(dirname "$0")/../lib/common.sh"
+parse_args "$@"
+banner "15 — Terraform Drift"
+
+info "این اسکریپت روی ماشین با terraform اجرا می‌شود (نه روی PVE)."
+info "ورودی: مسیر پوشه terraform به‌عنوان پارامتر اول"
+
+TF_DIR="${EXTRA_ARGS[0]:-.}"
+[ ! -d "$TF_DIR" ] && die "terraform dir not found: $TF_DIR"
+
+require_cmd terraform
+
+cd "$TF_DIR" || die "cannot cd to $TF_DIR"
+
+info "terraform plan -detailed-exitcode:"
+terraform plan -detailed-exitcode -no-color > /tmp/tfplan.out 2>&1
+rc=$?
+
+case $rc in
+    0)  ok "no drift"; exit 0 ;;
+    1)  crit "terraform plan failed — خطا در config"; tail -20 /tmp/tfplan.out; exit 2 ;;
+    2)  warn "DRIFT DETECTED — منابع در PVE با state فرق دارند"; 
+        grep -E '^\s+[~+-]' /tmp/tfplan.out | head -20
+        exit 1 ;;
+    *)  crit "unknown exit code: $rc"; exit 2 ;;
+esac
+
+scripts/16-cpu-steal.sh — CPU Steal
+bash
+
+#!/usr/bin/env bash
+set -uo pipefail
+source "$(dirname "$0")/../lib/common.sh"
+parse_args "$@"; assert_on_pve_node
+banner "16 — CPU Steal بالا"
+
+RC=0
+cores="$(nproc)"
+info "تعداد هسته فیزیکی: $cores"
+
+# جمع vCPU روی نود
+total_vcpu=0
+info "vCPU هر VM:"
+for vmid in $(qm list | awk 'NR>1{print $1}'); do
+    c="$(qm config "$vmid" 2>/dev/null | grep '^cores:' | awk '{print $2}')"
+    s="$(qm config "$vmid" 2>/dev/null | grep '^sockets:' | awk '{print $2}')"
+    c="${c:-1}"; s="${s:-1}"
+    vcpu=$((c * s))
+    st="$(qm status "$vmid" 2>/dev/null | awk '{print $2}')"
+    [ "$st" != "running" ] && continue
+    total_vcpu=$((total_vcpu + vcpu))
+    echo "  vmid=$vmid cores=$c sockets=$s total=$vcpu"
+done
+info "جمع vCPU در حال اجرا: $total_vcpu (روی $cores هسته)"
+
+ratio="$(awk -v v="$total_vcpu" -v c="$cores" 'BEGIN{printf "%.2f", v/c}')"
+if awk -v r="$ratio" 'BEGIN{exit !(r>2)}'; then
+    warn "oversubscription ratio: $ratio (>2)"
+    RC=1
+elif awk -v r="$ratio" 'BEGIN{exit !(r>1.5)}'; then
+    warn "oversubscription ratio: $ratio (>1.5)"
+    RC=1
+else
+    ok "oversubscription ratio: $ratio"
+fi
+
+# cpulimit های تنظیم‌شده
+info "VMهای با cpulimit:"
+for vmid in $(qm list | awk 'NR>1{print $1}'); do
+    cl="$(qm config "$vmid" 2>/dev/null | grep '^cpulimit:' | awk '{print $2}')"
+    [ -n "$cl" ] && echo "  vmid=$vmid cpulimit=$cl"
+done
+
+# load
+info "load average: $(cat /proc/loadavg)"
+
+exit $RC
+
+scripts/17-lxc-cgroup.sh — cgroup/AppArmor
+bash
+
+#!/usr/bin/env bash
+set -uo pipefail
+source "$(dirname "$0")/../lib/common.sh"
+parse_args "$@"; assert_on_pve_node
+banner "17 — LXC cgroup / AppArmor"
+
+CTID="${EXTRA_ARGS[0]:-}"
+[ -z "$CTID" ] && die "usage: $0 <ctid> [check|fix]"
+
+RC=0
+cfg="$(pct config "$CTID" 2>/dev/null)" || die "ctid=$CTID not found"
+
+# تست start
+if pct status "$CTID" 2>/dev/null | grep -q running; then
+    ok "ctid=$CTID running"
+    exit 0
+fi
+
+info "تلاش برای start با debug:"
+pct start "$CTID" --debug > /tmp/lxc-start.out 2>&1 || true
+
+if grep -q "cgroup" /tmp/lxc-start.out; then
+    crit "cgroup error detected"
+    grep "cgroup" /tmp/lxc-start.out | head -5 | sed 's/^/  /'
+    RC=2
+fi
+if grep -qi "apparmor denied" /tmp/lxc-start.out; then
+    crit "AppArmor denied"
+    grep -i "apparmor" /tmp/lxc-start.out | head -5 | sed 's/^/  /'
+    RC=2
+fi
+
+# kernel cmdline
+info "kernel cmdline: $(cat /proc/cmdline | grep -oE 'apparmor=[01]' || echo 'apparmor=default')"
+
+if [ "$ACTION" = "fix" ] && [ $RC -ge 2 ]; then
+    if confirm "افزودن lxc.apparmor.profile: unconfined به config موقتاً"; then
+        if ! echo "$cfg" | grep -q 'lxc.apparmor.profile'; then
+            run_sh "add unconfined" "echo 'lxc.apparmor.profile: unconfined' >> /etc/pve/lxc/${CTID}.conf"
+        else
+            run_sh "modify unconfined" "sed -i 's/^lxc.apparmor.profile:.*/lxc.apparmor.profile: unconfined/' /etc/pve/lxc/${CTID}.conf"
+        fi
+        if pct start "$CTID"; then
+            ok "ctid=$CTID started"
+            warn "این یک workaround است — ریشه را حل کنید (kernel/AppArmor)"
+        fi
+    fi
+fi
+
+exit $RC
+
+scripts/18-destroy-stuck.sh — Destroy گیر کرده
+bash
+
+#!/usr/bin/env bash
+set -uo pipefail
+source "$(dirname "$0")/../lib/common.sh"
+parse_args "$@"; assert_on_pve_node
+banner "18 — Destroy گیر کرده / دیسک باقی‌مانده"
+
+RC=0
+info "VMهایی که در config نیستند ولی دیسک دارند:"
+live_vmids="$(qm list | awk 'NR>1{print $1}' | sort -u)"
+
+# روی هر storage، دنبال دیسک‌های vm-<id>- بگرد
+for store in $(pvesm status -format yaml 2>/dev/null | awk '/^- storage:/{print $3}'); do
+    for vol in $(pvesm list "$store" 2>/dev/null | awk 'NR>1 && /vm-[0-9]+-disk/ {print $1}'); do
+        vmid="$(echo "$vol" | grep -oE 'vm-[0-9]+' | cut -d- -f2)"
+        if ! echo "$live_vmids" | grep -qx "$vmid"; then
+            warn "orphan: $vol (vmid=$vmid) on $store"
+            RC=1
+        fi
+    done
+done
+
+# VMهای با status unknown
+for vmid in $(qm list | awk 'NR>1{print $1}'); do
+    lock="$(qm config "$vmid" 2>/dev/null | grep '^lock:' | awk '{print $2}')"
+    [ "$lock" = "destroyed" ] && { warn "vmid=$vmid lock=destroyed"; RC=1; }
+done
+
+if [ "$ACTION" = "fix" ] && [ $RC -ge 1 ]; then
+    if confirm "پاک‌سازی orphan دیسک‌ها (با pvesm free)"; then
+        for store in $(pvesm status -format yaml 2>/dev/null | awk '/^- storage:/{print $3}'); do
+            for vol in $(pvesm list "$store" 2>/dev/null | awk 'NR>1 && /vm-[0-9]+-disk/ {print $1}'); do
+                vmid="$(echo "$vol" | grep -oE 'vm-[0-9]+' | cut -d- -f2)"
+                if ! echo "$live_vmids" | grep -qx "$vmid"; then
+                    run "free $vol" pvesm free "$vol" || true
+                fi
+            done
+        done
+    fi
+fi
+
+exit $RC
+
+scripts/19-quorum.sh — Quorum Lost (خطرناک)
+bash
+
+#!/usr/bin/env bash
+set -uo pipefail
+source "$(dirname "$0")/../lib/common.sh"
+parse_args "$@"; assert_on_pve_node
+banner "19 — Quorum Lost"
+
+RC=0
+
+# وضعیت
+info "pvecm status:"
+pvecm status 2>/dev/null | sed 's/^/  /'
+
+if pvecm status 2>/dev/null | grep -q "Quorate:.*Yes"; then
+    ok "quorum OK"
+else
+    crit "QUORUM LOST"
+    RC=2
+fi
+
+# Corosync
+if command -v corosync-cfgtool >/dev/null 2>&1; then
+    info "corosync-cfgtool -s:"
+    corosync-cfgtool -s 2>/dev/null | sed 's/^/  /'
+fi
+
+# تعداد نودها
+expected="$(pvecm status 2>/dev/null | awk -F: '/Expected votes/{print $2}' | tr -d ' ')"
+total="$(pvecm status 2>/dev/null | awk -F: '/Total votes/{print $2}' | tr -d ' ')"
+info "votes: total=$total expected=$expected"
+
+if [ "$ACTION" = "fix" ] && [ $RC -ge 2 ]; then
+    cat <<'EOF'
+
+⚠️  هشدار مهم:
+    pvecm expected 1 فقط در شرایط اضطراری و با تأیید صریح!
+    این کار می‌تواند split-brain ایجاد کند.
+
+    قبل از آن:
+      1) نودهای دیگر را چک کنید:  pvecm nodes
+      2) شبکه corosync:            journalctl -u corosync -n 50
+      3) اگر نود خراب است:         pvecm delnode <node>  (بعد از خاموشی)
+
+EOF
+    if [ "$ASSUME_YES" = "1" ] || confirm "در صورت اطمینان، pvecm expected 1 اجرا شود؟"; then
+        warn "این عملیات خطرناک است. تایپ کنید 'emergency' برای ادامه:"
+        if [ "$ASSUME_YES" = "1" ]; then
+            run "expected 1" pvecm expected 1 || true
+        else
+            read -r a
+            if [ "$a" = "emergency" ]; then
+                run "expected 1" pvecm expected 1 || true
+                ok "quorum موقتاً برقرار شد — سریع ریشه را حل کنید"
+            else
+                info "لغو شد"
+            fi
+        fi
+    fi
+fi
+
+exit $RC
+
+scripts/20-tls.sh — TLS Verify
+bash
+
+#!/usr/bin/env bash
+set -uo pipefail
+source "$(dirname "$0")/../lib/common.sh"
+parse_args "$@"; assert_on_pve_node
+banner "20 — TLS Verify"
+
+RC=0
+HOST="${PVE_HOST:-$(hostname -f)}"
+
+# گواهی فعلی
+info "گواهی فعلی $HOST:8006:"
+if echo | openssl s_client -connect "${HOST}:8006" 2>/dev/null \
+    | openssl x509 -noout -dates -subject -ext subjectAltName 2>/dev/null | sed 's/^/  /'; then
+    ok "گواهی خوانده شد"
+else
+    crit "نمی‌توان گواهی را خواند"
+    RC=2
+fi
+
+# آیا در CA store هست؟
+if [ -f /etc/pve/pve-root-ca.pem ]; then
+    info "pve-root-ca.pem موجود است"
+    if [ -f /usr/local/share/ca-certificates/pve-ca.crt ]; then
+        ok "CA در trust store کپی شده"
+    else
+        warn "CA در trust store نیست — verify از سمت ابزارها fail می‌شود"
+        RC=1
+    fi
+fi
+
+# تست verify از خود سیستم
+if curl -s --cacert /etc/pve/pve-root-ca.pem "https://${HOST}:8006/api2/json/version" >/dev/null 2>&1; then
+    ok "curl با CA خود PVE OK"
+else
+    warn "curl با CA خود PVE fail — CN/SAN با hostname تطابق ندارد؟"
+    RC=1
+fi
+
+if [ "$ACTION" = "fix" ] && [ $RC -ge 1 ]; then
+    if confirm "نصب pve-root-ca.pem در trust store سیستم"; then
+        run_sh "copy ca" "cp /etc/pve/pve-root-ca.pem /usr/local/share/ca-certificates/pve-ca.crt" || true
+        run "update-ca-certificates" update-ca-certificates || true
+        ok "CA نصب شد — ابزارها بدون --insecure کار می‌کنند"
+    fi
+fi
+
+if [ $RC -ge 1 ]; then
+    info "توصیهٔ نهایی:"
+    echo "  1) گواهی واقعی (Let's Encrypt) در /etc/pve/local/pve-ssl.pem"
+    echo "  2) یا CA را به trust store اضافه کنید (بالا)"
+    echo "  3) هرگز verify=False در production نگذارید"
+fi
+
+exit $RC
+
+scripts/21-vm-stop.sh — VM خودکار Stop
+bash
+
+#!/usr/bin/env bash
+set -uo pipefail
+source "$(dirname "$0")/../lib/common.sh"
+parse_args "$@"; assert_on_pve_node
+banner "21 — VM بی‌دلیل Stop می‌شود"
+
+VMID="${EXTRA_ARGS[0]:-}"
+[ -z "$VMID" ] && die "usage: $0 <vmid> [check|fix]"
+
+RC=0
+# وضعیت فعلی
+st="$(qm status "$VMID" 2>/dev/null | awk '{print $2}')"
+info "وضعیت فعلی: $st"
+
+# config مهم
+info "کانفیگ مهم:"
+qm config "$VMID" 2>/dev/null | grep -E "^(boot|memory|balloon|scsi|ide|sata|ostype|kvm|bios)" | sed 's/^/  /'
+
+# تسک‌های اخیر مربوط به این vmid
+info "۱۰ تسک اخیر این vmid:"
+pvesh get "/nodes/$(hostname -s)/tasks" --limit 200 --output-format json 2>/dev/null \
+    | python3 -c "
+import sys,json,time
+for t in json.load(sys.stdin):
+    if str(t.get('id'))!='$VMID': continue
+    ts=time.strftime('%H:%M:%S', time.localtime(t.get('starttime',0)))
+    print(f'  {ts} {t.get(\"type\"):<10} status={t.get(\"status\")} exit={(t.get(\"exitstatus\") or \"\")[:40]}')
+" | head -10
+
+# لاگ QEMU
+info "آخرین ۲۰ خط لاگ QEMU برای این VM:"
+journalctl -u "qemu-server@${VMID}" -n 20 --no-pager 2>/dev/null | sed 's/^/  /' || \
+    info "  (log unit موجود نیست)"
+
+# علت رایج: ISO بوت که وجود ندارد
+iso="$(qm config "$VMID" 2>/dev/null | grep -E '^(ide2|sata2):' | grep -oE 'iso/[^,]+' | head -1)"
+if [ -n "$iso" ]; then
+    iso_path="/var/lib/vz/template/${iso}"
+    if [ ! -f "$iso_path" ]; then
+        crit "ISO وجود ندارد: $iso_path"
+        RC=2
+    fi
+fi
+
+# KVM support
+if qm config "$VMID" 2>/dev/null | grep -q '^kvm: 0'; then
+    warn "KVM خاموش است (kvm: 0) — عملکرد ضعیف"
+    RC=1
+fi
+
+if [ "$ACTION" = "fix" ] && [ $RC -ge 1 ]; then
+    info "پیشنهاد:"
+    echo "  qm set $VMID --boot order=scsi0"
+    echo "  qm set $VMID --ide2 none,media=cdrom"
+fi
+
+exit $RC
+
+scripts/22-agent.sh — Guest Agent Timeout
+bash
+
+#!/usr/bin/env bash
+set -uo pipefail
+source "$(dirname "$0")/../lib/common.sh"
+parse_args "$@"; assert_on_pve_node
+banner "22 — Guest Agent Timeout"
+
+VMID="${EXTRA_ARGS[0]:-}"
+[ -z "$VMID" ] && die "usage: $0 <vmid> [check|fix]"
+
+RC=0
+# چک config
+agent="$(qm config "$VMID" 2>/dev/null | grep '^agent:' | awk '{print $2}' | cut -d, -f1)"
+if [ "$agent" = "1" ]; then
+    ok "agent:1 در config"
+else
+    warn "agent در config فعال نیست (مقدار: $agent)"
+    RC=1
+fi
+
+# ping
+if qm agent "$VMID" ping >/dev/null 2>&1; then
+    ok "agent پاسخ می‌دهد"
+    # دریافت اطلاعات
+    info "OS info از agent:"
+    qm agent "$VMID" get-osinfo 2>/dev/null | sed 's/^/  /'
+else
+    crit "agent پاسخ نمی‌دهد (timeout)"
+    RC=2
+fi
+
+# virtio port داخل VM (اگر کنسول داریم)
+info "برای رفع در VM: apt install qemu-guest-agent && systemctl enable --now qemu-guest-agent"
+
+if [ "$ACTION" = "fix" ]; then
+    if [ "$agent" != "1" ]; then
+        if confirm "فعال کردن agent در config"; then
+            run "set agent 1" qm set "$VMID" --agent 1
+            warn "باید VM را restart کنید"
+        fi
+    fi
+    if qm agent "$VMID" ping >/dev/null 2>&1; then
+        ok "agent OK"
+    else
+        info "agent در config هست ولی داخل VM نصب نیست/فعال نیست"
+    fi
+fi
+
+exit $RC
+
+scripts/23-ceph-upgrade.sh — apt + Ceph
+bash
+
+#!/usr/bin/env bash
+set -uo pipefail
+source "$(dirname "$0")/../lib/common.sh"
+parse_args "$@"; assert_on_pve_node
+banner "23 — apt + Ceph"
+
+require_cmd ceph
+RC=0
+
+# سلامت اولیه
+info "ceph -s:"
+ceph -s 2>/dev/null | head -20 | sed 's/^/  /'
+
+if ceph health 2>/dev/null | grep -q HEALTH_OK; then
+    ok "HEALTH_OK"
+else
+    warn "Ceph سالم نیست — قبل از ارتقا حل کنید"
+    RC=1
+fi
+
+# نسخه‌ها
+info "نسخه Ceph روی نودهای کلاستر:"
+ceph versions 2>/dev/null | head -10 | sed 's/^/  /'
+
+# flagها
+info "flagهای active:"
+ceph osd dump 2>/dev/null | grep -E "^flags" | sed 's/^/  /'
+
+# چک: آپدیت موجود؟
+upd="$(apt list --upgradable 2>/dev/null | grep -c -E '^ceph|^librados|^librbd' || true)"
+[ "$upd" -gt 0 ] && warn "$upd بسته Ceph قابل ارتقاست"
+
+if [ "$ACTION" = "fix" ]; then
+    cat <<'EOF'
+
+پروسهٔ امن ارتقای Ceph در Proxmox:
+  1) هر نود به‌نوبت:
+       ceph osd set noout
+       ceph osd set norebalance
+       ceph osd set noup
+  2) apt dist-upgrade روی همان نود
+  3) ریبوت (اگر kernel تغییر کرد)
+  4) چک: ceph -s → باید HEALTH_OK باشد
+  5) برداشتن flagها:
+       ceph osd unset noup
+       ceph osd unset norebalance
+       ceph osd unset noout
+  6) رفتن به نود بعدی
+
+⚠️  هرگز دو نود را همزمان آپدیت نکنید!
+EOF
+
+    if confirm "اجرای flagهای maintenance روی این نود"; then
+        run "noout" ceph osd set noout || true
+        run "norebalance" ceph osd set norebalance || true
+        run "noup" ceph osd set noup || true
+        info "flagها تنظیم شد — apt dist-upgrade را دستی اجرا کنید، سپس unset"
+    fi
+fi
+
+exit $RC
+
+scripts/24-console.sh — SPICE/Console
+bash
+
+#!/usr/bin/env bash
+set -uo pipefail
+source "$(dirname "$0")/../lib/common.sh"
+parse_args "$@"; assert_on_pve_node
+banner "24 — Console / SPICE"
+
+RC=0
+
+# پورت‌های ضروری
+for port in 8006 3128 5900; do
+    if ss -tlnp 2>/dev/null | grep -q ":$port "; then
+        ok "port $port listening"
+    else
+        warn "port $port not listening"
+        [ "$port" = "8006" ] && RC=2
+        [ "$port" = "3128" ] && [ $RC -lt 1 ] && RC=1
+    fi
+done
+
+# سرویس pveproxy
+if systemctl is-active --quiet pveproxy; then
+    ok "pveproxy active"
+else
+    crit "pveproxy down"
+    RC=2
+fi
+
+# فایروال PVE
+if command -v pve-firewall >/dev/null 2>&1; then
+    info "pve-firewall status:"
+    pve-firewall status 2>/dev/null | sed 's/^/  /'
+fi
+
+# VM display config (اختیاری)
+VMID="${EXTRA_ARGS[0]:-}"
+if [ -n "$VMID" ]; then
+    info "display config vmid=$VMID:"
+    qm config "$VMID" 2>/dev/null | grep -E "^(vga|serial[0-9])" | sed 's/^/  /'
+    if ! qm config "$VMID" 2>/dev/null | grep -qE '^vga:'; then
+        warn "vga تنظیم نشده — console خالی می‌ماند"
+        RC=1
+    fi
+fi
+
+if [ "$ACTION" = "fix" ] && [ $RC -ge 1 ]; then
+    if confirm "restart pveproxy"; then
+        run "restart pveproxy" systemctl restart pveproxy || true
+    fi
+    if [ -n "$VMID" ] && [ "$RC" -ge 1 ]; then
+        if confirm "set vga std برای vmid=$VMID"; then
+            run "set vga" qm set "$VMID" --vga std || true
+        fi
+    fi
+fi
+
+exit $RC
+
+۴) Makefile — اتصال به all scenarios
+makefile
+
+.PHONY: help check-all fix-all list \
+        s1 s2 s3 s4 s5 s6 s7 s8 s9 s10 s11 s12 s13 s14 s15 s16 s17 s18 s19 s20 s21 s22 s23 s24
+
+SHELL := /bin/bash
+RB := ./runbook.sh
+
+help:
+	@$(RB) --help
+
+# اجرای همه check
+check-all:
+	@fail=0; \
+	for i in $$(seq 1 24); do \
+	    [ $$i -eq 15 ] && continue; \
+	    [ $$i -eq 17 ] && continue; \
+	    [ $$i -eq 22 ] && continue; \
+	    [ $$i -eq 21 ] && continue; \
+	    echo "=== scenario $$i ==="; \
+	    $(RB) $$i check || rc=$$?; \
+	done; \
+	echo "done"
+
+# اجرای fix با تأیید — برای سناریوهای auto-fixable
+fix-all:
+	@echo "این عملیات برای هر سناریوی قابل رفع خودکار اجرا می‌شود."
+	@for i in 1 4 5 7 8 11 14 18 20 24; do \
+	    echo "=== fix $$i ==="; \
+	    $(RB) $$i fix; \
+	done
+
+# میان‌بر سناریوهای خاص
+s1:  ; @$(RB) 1  $(ARGS)
+s2:  ; @$(RB) 2  $(ARGS)
+s3:  ; @$(RB) 3  $(ARGS)
+s4:  ; @$(RB) 4  $(ARGS)
+s5:  ; @$(RB) 5  $(ARGS)
+s6:  ; @$(RB) 6  $(ARGS)
+s7:  ; @$(RB) 7  $(ARGS)
+s8:  ; @$(RB) 8  $(ARGS)
+s9:  ; @$(RB) 9  $(ARGS)
+s10: ; @$(RB) 10 $(ARGS)
+s11: ; @$(RB) 11 $(ARGS)
+s12: ; @$(RB) 12 $(ARGS)
+s13: ; @$(RB) 13 $(ARGS)
+s14: ; @$(RB) 14 $(ARGS)
+s15: ; @$(RB) 15 $(ARGS)
+s16: ; @$(RB) 16 $(ARGS)
+s17: ; @$(RB) 17 $(ARGS)
+s18: ; @$(RB) 18 $(ARGS)
+s19: ; @$(RB) 19 $(ARGS)
+s20: ; @$(RB) 20 $(ARGS)
+s21: ; @$(RB) 21 $(ARGS)
+s22: ; @$(RB) 22 $(ARGS)
+s23: ; @$(RB) 23 $(ARGS)
+s24: ; @$(RB) 24 $(ARGS)
+
+list:
+	@$(RB) --help | grep -E '^ [0-9 ]{2,4} ' | sed 's/^/  /'
+
+۵) README.md
+markdown
+
+# PVE Runbook
+
+اسکریپت‌های قابل اجرا برای ۲۴ سناریوی ترابل‌شات Proxmox VE.
+
+## نصب
+
+```bash
+git clone <this-repo> /opt/pve-runbook
+cd /opt/pve-runbook
+chmod +x runbook.sh scripts/*.sh
+
+استفاده
+bash
+
+# تشخیص بدون تغییر
+./runbook.sh 1 check
+./runbook.sh lock check
+
+# رفع با تأیید تعاملی
+./runbook.sh 1 fix
+
+# رفع بدون تأیید (CI/automation)
+ASSUME_YES=1 ./runbook.sh 1 fix
+
+# dry-run
+./runbook.sh 5 fix --dry-run
+
+متغیرهای محیطی
+var	مثال	برای
+PVE_HOST	10.0.0.11	سناریوهای API
+PVE_USER	automation@pve	توکن
+PVE_TOKEN_NAME	ansible	توکن
+PVE_TOKEN	xxx-xxx	توکن
+LOG_FILE	/var/log/pve-runbook.log	لاگ
+ASSUME_YES	1	CI
+DRY_RUN	1	تست
+THIN_WARN / THIN_CRIT	75 / 90	آستانه thin pool
+MAX_OFFSET	1.0	NTP
+DISK_WARN / DISK_CRIT	85 / 95	دیسک
+Cron پیشنهادی
+text
+
+# هر ۱۵ دقیقه چک‌های سبک، فقط در صورت مشکل هشدار
+*/15 * * * * cd /opt/pve-runbook && for i in 1 5 7 8 19; do ./runbook.sh $i check || /usr/local/bin/notify-pve $i; done
+
+# روزانه backup health
+0 3 * * * cd /opt/pve-runbook && ./runbook.sh 10 check
+
+نکات ایمنی
+
+    اسکریپت‌ها به‌طور پیش‌فرض در حالت check اجرا می‌شوند (بدون تغییر)
+
+    fix فقط برای عملیات امن پیاده‌سازی شده
+
+    سناریوی ۱۹ (quorum) نیاز به تأیید emergency دارد — خودکار اجرا نمی‌شود
+
+    همه دستورات در LOG_FILE لاگ می‌شوند
+
+text
+
+
+---
+
+## ۶) نصب و راه‌اندازی سریع
+
+```bash
+mkdir -p /opt/pve-runbook/{lib,scripts}
+# کدهای بالا را در فایل‌ها بریزید
+chmod +x /opt/pve-runbook/runbook.sh /opt/pve-runbook/scripts/*.sh
+cd /opt/pve-runbook
+
+# تست
+./runbook.sh --help
+./runbook.sh 1 check
+./runbook.sh 7 check --dry-run
+
+۷) آنچه به‌دست آوردید
+
+    ۲۴ اسکریپت اجرایی، همه با exit code استاندارد
+
+    کتابخانهٔ مشترک با dry-run، تأیید، لاگ، wrapper API
+
+    runbook.sh dispatcher که همه را با شماره یا نام صدا می‌زند
+
+    Makefile برای CI/cron integration
+
+    Safe by default: هیچ fix بدون تأیید اجرا نمی‌شود، quorum نیاز به emergency دارد
+
+    قابل اتصال به Nagios/Icinga/Zabbix (exit code) و Telegram/cron (لاگ)
+
+می‌توانم در ادامه:
+
+    پکیج DEB بسازم برای نصب سیستم‌گستر (dpkg-buildpackage)
+
+    GitHub Actions CI برای shellcheck + تست روی container
+
+    نسخهٔ Ansible که این اسکریپت‌ها را در maintenance.yml صدا بزند
+
+    داشبورد Grafana برای metricهای همین چک‌ها
+
+کدام یک را می‌خواهید؟
+یک چیت شیت مناسب پراکسماکس برای مهندسین دواپس و مهندسین زیرساخت چی توصیه میکنی؟
+
+The user wants a cheat sheet for Proxmox for DevOps and infrastructure engineers. Let me create a well-organized, practical cheat sheet that's focused on what DevOps/infra engineers actually need daily. I should make it comprehensive but focused on the most useful commands, organized by task/workflow rather than just alphabetically.
+
+Let me structure it as a proper cheat sheet - concise, practical, organized by use case. I'll cover:
+
+    Quick reference - API/connection
+
+    VM operations (most common)
+
+    Container operations
+
+    Storage
+
+    Backup/restore
+
+    Network
+
+    Cluster
+
+    Monitoring/health
+
+    Automation
+
+    Troubleshooting one-liners
+
+    File locations
+
+    Ports/URLs
+
+I should focus on the "one-liner" style that's actually useful - the things you'd actually paste into a terminal. Avoid repeating what's already been covered extensively, but this is a cheat sheet so some repetition is fine and expected.
+
+Let me make it practical, dense, and organized by workflow. Include the DevOps-relevant things like API, automation, terraform/ansible snippets.
+Proxmox VE Cheat Sheet — DevOps & Infrastructure Engineers
+
+طراحی شده برای کار روزمره، نه یادگیری. هر بخش بر اساس workflow، نه الفبا. تمام چیزهایی که واقعاً در terminal تایپ می‌کنید.
+۰) اتصال و احراز هویت
+bash
+
+# --- محیط: این‌ها را در shell export کنید ---
+export PVE_HOST="10.0.0.11"
+export PVE_USER="automation@pve"
+export PVE_TOKEN_NAME="ansible"
+export PVE_TOKEN="xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"
+
+# --- API via curl ---
+PVE="https://${PVE_HOST}:8006/api2/json"
+AUTH="Authorization: PVEAPIToken=${PVE_USER}!${PVE_TOKEN_NAME}=${PVE_TOKEN}"
+
+curl -sk -H "$AUTH" "$PVE/version"                    # تست اتصال
+curl -sk -H "$AUTH" "$PVE/nodes"                      # لیست نودها
+curl -sk -H "$AUTH" "$PVE/cluster/resources?type=vm"  # همه VMها
+
+# --- pvesh (محلی روی نود) ---
+pvesh get /cluster/resources --type vm
+pvesh get /nodes/<node>/qemu --output-format json
+pvesh usage /nodes/<node>/qemu/<vmid>/status/start    # مستند endpoint
+
+# --- SSH to node ---
+ssh root@${PVE_HOST}
+
+# --- پنل ---
+# https://${PVE_HOST}:8006
+# پورت‌های مهم: 8006 (panel/API), 3128 (SPICE), 5900-6100 (VNC)
+# 5405-5412 UDP (corosync), 6789/3300 (ceph mon), 22 (ssh)
+
+۱) VM — چرخه عمر
+bash
+
+# ---- لیست و جستجو ----
+qm list                                              # همه VMها
+qm list | awk 'NR>1 && $3=="running"'                # فقط running
+qm config 100                                        # کانفیگ کامل
+qm config 100 | grep -E "^(cores|memory|scsi|net)"   # فقط مهم‌ها
+qm status 100                                        # وضعیت
+qm pending 100                                       # تغییرات در انتظار
+
+# ---- ساخت ----
+qm create 100 --name web01 --memory 2048 --cores 2 \
+  --net0 virtio,bridge=vmbr0 --scsi0 local-lvm:20 \
+  --ostype l26 --ide2 local:iso/ubuntu-22.04.iso,media=cdrom \
+  --boot order=scsi0
+
+# ---- Clone (DevOps: همیشه full) ----
+qm clone 9000 100 --name web01 --full 1 --storage local-lvm
+qm clone 9000 100 --name web01 --full 1 --target pve2   # به نود دیگر
+
+# ---- استارت/استاپ ----
+qm start 100
+qm shutdown 100 --timeout 60 --forceStop 1   # graceful
+qm stop 100                                   # force (خطر!)
+qm reboot 100
+
+# ---- حذف (DevOps: همیشه purge) ----
+qm destroy 100 --purge 1 --destroy-unreferenced-disks 1
+
+# ---- Unlock (بعد از تسک شکست‌خورده) ----
+qm unlock 100
+
+# ---- Template ----
+qm template 100
+
+۲) VM — تنظیمات سریع
+bash
+
+# ---- منابع ----
+qm set 100 --memory 4096 --cores 4
+qm set 100 --balloon 0                    # خاموش کردن balloon (DevOps: برای DB)
+qm set 100 --cpu host                     # performance، ولی migration نمی‌شود
+qm set 100 --cpu x86-64-v2-AES            # برای migration
+qm set 100 --cpulimit 4
+
+# ---- دیسک ----
+qm resize 100 scsi0 +20G                          # فقط افزایش
+qm move-disk 100 scsi0 local-lvm --delete 1       # انتقال
+qm importdisk 100 /tmp/disk.qcow2 local-lvm       # ایمپورت qcow2/raw
+qm disk rescan                                    # شناسایی دیسک جدید
+
+# ---- شبکه ----
+qm set 100 --net0 virtio,bridge=vmbr0
+qm set 100 --net1 virtio,bridge=vmbr1,tag=100    # VLAN 100
+
+# ---- Cloud-init ----
+qm set 100 --ide2 local:cloudinit \
+           --ciuser ubuntu \
+           --sshkeys ~/.ssh/id_rsa.pub \
+           --ipconfig0 ip=10.0.0.100/24,gw=10.0.0.1
+qm cloudinit update 100
+qm cloudinit dump 100 network    # محتوای cloud-init network
+qm cloudinit dump 100 user       # محتوای user-data
+
+۳) Snapshot (DevOps: قبل از هر تغییر)
+bash
+
+qm snapshot 100 pre-upgrade --description "before kernel 6.5"
+qm listsnapshot 100
+qm rollback 100 pre-upgrade
+qm delsnapshot 100 pre-upgrade
+
+# با RAM state (کند، حجم بیشتر)
+qm snapshot 100 state1 --vmstate 1
+
+# DevOps pattern: در CI قبل از هر deployment
+for vmid in 100 101 102; do
+  qm snapshot $vmid "pre-deploy-$(date +%s)" --description "auto"
+done
+
+۴) Container (LXC)
+bash
+
+pct list
+pct config 200
+pct status 200
+pct start 200 [--debug 1]
+pct stop 200
+
+# ---- ساخت ----
+pveam update
+pveam available --section system | grep ubuntu
+pveam download local ubuntu-22.04-standard_22.04-1_amd64.tar.zst
+
+pct create 200 local:vztmpl/ubuntu-22.04-standard_22.04-1_amd64.tar.zst \
+  --hostname ct-web --memory 1024 --cores 2 \
+  --rootfs local-lvm:8 --net0 name=eth0,bridge=vmbr0,ip=dhcp \
+  --unprivileged 1 --features nesting=1
+
+# ---- exec و debug ----
+pct exec 200 -- apt update            # دستور یک‌باره
+pct enter 200                          # شل تعاملی
+pct exec 200 -- bash < script.sh       # اجرای اسکریپت
+
+# ---- کپی فایل ----
+pct push 200 /etc/foo /etc/foo
+pct pull 200 /var/log/bar /tmp/bar
+
+# ---- resize ----
+pct resize 200 rootfs +4G
+pct fstrim 200                          # برای thin pool
+
+# ---- clone ----
+pct clone 200 201 --hostname ct-db --full 1
+
+۵) Storage
+bash
+
+# ---- وضعیت ----
+pvesm status                            # همه storageها
+pvesm status | grep -v active           # غیر-active ها (توجه!)
+pvesm list local-lvm                    # محتویات
+pvesm list local-lvm --content backup
+
+# ---- افزودن ----
+pvesm add dir backup-nfs --path /mnt/pve/backup \
+  --content backup,iso --maxfiles 3
+pvesm add nfs backup-nfs --server 10.0.0.5 \
+  --export /exports/backup --content backup
+pvesm add lvmthin vg-new --vgname pve --thinpool data \
+  --content images,rootdir
+
+# ---- تغییر ----
+pvesm set backup-nfs --content backup,iso
+pvesm set old-storage --disable 1        # غیرفعال موقت
+
+# ---- حذف (فقط از config) ----
+pvesm remove backup-nfs
+
+# ---- free orphan volume ----
+pvesm free local-lvm:vm-100-disk-0
+
+# ---- LVM ----
+lvs -o lv_name,data_percent,lv_size
+lvextend -L +50G /dev/pve/data           # بزرگ کردن thin pool
+
+۶) Backup & Restore
+bash
+
+# ---- vzdump (بکاپ) ----
+vzdump 100 --storage backup-store --mode snapshot \
+  --compress zstd --prune-backups keep-daily=7,keep-weekly=4
+
+# همه VMها به‌جز template
+vzdump --all --exclude 9000,9001 --storage backup-store --mode snapshot
+
+# با محدودیت bandwidth (KB/s)
+vzdump 100 --storage backup-store --bwlimit 50000 --ionice 7
+
+# ---- Restore ----
+qmrestore /mnt/backup/vzdump-qemu-100.vma.zst 110 \
+  --storage local-lvm --unique 1
+
+# با vmid جدید و storage دیگر
+qmrestore /mnt/backup/vzdump-qemu-100.vma.zst 999 \
+  --storage local-lvm
+
+# CT restore
+pct restore 210 /mnt/backup/vzdump-lxc-200.tar.zst \
+  --storage local-lvm --rootfs 16
+
+# ---- prune دستی ----
+pvesm list backup-store --content backup | grep vm-100
+# حذف دستی
+pvesh delete /nodes/<node>/storage/backup-store/content/<volid>
+
+۷) Migration
+bash
+
+# ---- online (VM روشن) ----
+qm migrate 100 pve2 --online --with-local-disks --bwlimit 500000
+
+# ---- offline ----
+qm migrate 100 pve2 --offline
+
+# ---- CT ----
+pct migrate 200 pve2 --restart 1
+
+# ---- تنظیم شبکه migration در datacenter.cfg ----
+# migration: type=secure,network=10.0.0.0/24
+
+# ---- تست MTU قبل از migration ----
+ping -M do -s 8972 -c1 pve2
+
+۸) کلاستر
+bash
+
+# ---- وضعیت ----
+pvecm status                    # quorum + تعداد نود
+pvecm nodes                     # لیست نودها
+
+# ---- ساخت ----
+pvecm create prod-cluster       # روی نود اول
+pvecm add 10.0.0.12             # روی نود جدید
+
+# ---- حذف نود ----
+# ⚠️ قبل از delnode، VMها migrate و نود خاموش
+pvecm delnode pve3
+
+# ---- QDevice (کلاستر ۲ نوده) ----
+pvecm qdevice setup 10.0.0.100
+
+# ---- اضطراری (خطرناک!) ----
+pvecm expected 1                # فقط اگر نودها تعمداً کم شده
+
+۹) HA (High Availability)
+bash
+
+ha-manager status
+ha-manager config
+ha-manager add vm:100 --state started
+ha-manager set vm:100 --state disabled     # برای maintenance
+ha-manager remove vm:100
+
+# ---- گروه (محدودیت نود) ----
+ha-manager groupadd web-group --nodes "pve1:1,pve2:1"
+ha-manager add vm:100 --group web-group
+
+# ---- node maintenance ----
+ha-manager crm-command node-maintenance enable pve1
+# → همه VMهای HA migrate می‌شوند، بعد آپدیت
+ha-manager crm-command node-maintenance disable pve1
+
+۱۰) Ceph (اگر دارید)
+bash
+
+# ---- سلامت ----
+ceph -s
+ceph health detail
+ceph osd tree
+ceph osd df
+ceph osd perf
+ceph pg dump_stuck [inactive|unclean]
+ceph versions                     # نسخه‌ها روی نودها
+
+# ---- initialization ----
+pveceph init --network 10.10.10.0/24
+pveceph mon create
+pveceph mgr create
+pveceph osd create /dev/sdb
+pveceph osd create /dev/sdc --db_dev /dev/nvme0n1
+
+# ---- pool ----
+pveceph pool create k8s-pool --size 3 --pg_num 128
+pveceph pool destroy k8s-pool
+
+# ---- maintenance (قبل از apt upgrade روی نود Ceph) ----
+ceph osd set noout
+ceph osd set norebalance
+ceph osd set noup
+# apt dist-upgrade
+ceph osd unset noup
+ceph osd unset norebalance
+ceph osd unset noout
+
+# ---- repair ----
+ceph pg repair 1.2a
+ceph osd reweight 3 0.8
+
+۱۱) شبکه (ifupdown2)
+bash
+
+# ---- تغییر بدون قطعی ----
+ifreload -a                      # اعمال تغییرات /etc/network/interfaces
+ifquery --check /etc/network/interfaces
+
+# ---- bridge ----
+ip -br a
+bridge link
+ip link show vmbr0
+
+# ---- ساخت bridge دستی ----
+# /etc/network/interfaces:
+# auto vmbr1
+# iface vmbr1 inet manual
+#     bridge-ports eth1
+#     bridge-stp off
+#     bridge-fd 0
+
+# ---- VLAN (tagged) ----
+# bridge-ports eth1.100
+# یا در VM: net0: virtio,bridge=vmbr0,tag=100
+
+# ---- MTU check ----
+ping -M do -s 8972 -c1 <other-node>
+ip link show | grep mtu
+
+۱۲) Firewall (PVE)
+bash
+
+pve-firewall status
+pve-firewall compile                     # iptables نهایی
+pve-firewall simulate 10.0.0.5 10.0.0.100 22 tcp
+pve-firewall localnet
+
+# ---- فایل‌ها ----
+# /etc/pve/firewall/cluster.fw           # cluster level
+# /etc/pve/firewall/<vmid>.fw            # per-VM
+# /etc/pve/nodes/<node>/host.fw          # host level
+
+# ---- فعال‌سازی ----
+# در datacenter.fw: enable: 1
+
+۱۳) کاربران و دسترسی‌ها
+bash
+
+# ---- کاربران ----
+pveum user list
+pveum user add automation@pve --comment "CI bot"
+pveum user modify automation@pve --enable 0
+pveum user delete automation@pve
+pveum passwd automation@pve
+
+# ---- گروه‌ها ----
+pveum group add devops --comment "DevOps team"
+pveum group add-user devops automation@pve
+
+# ---- نقش‌ها ----
+pveum role list
+pveum role add VMBot --privs "VM.Allocate,VM.PowerMgmt,VM.Config.Disk,VM.Config.Network"
+
+# ---- ACL ----
+pveum acl modify /vms --users automation@pve --roles PVEVMAdmin
+pveum acl modify /storage --tokens 'automation@pve!ansible' --roles PVEDatastoreUser
+pveum acl list
+
+# ---- توکن (DevOps: همیشه) ----
+pveum token add automation@pve ansible --privsep 0
+pveum token list automation@pve
+pveum token remove automation@pve old
+
+# ---- realm ----
+pveum realm list
+pveum realm add ldap-corp --type ldap --server1 ldap.corp.local
+
+۱۴) پایش و سلامت — One-Liners
+bash
+
+# ---- وضعیت کلی ----
+pvecm status | grep Quorate
+pvesm status | awk 'NR>1 && $3!="active"'
+systemctl status pve-cluster corosync pvestatd pvedaemon pveproxy
+
+# ---- منابع ----
+pveperf                                 # benchmark کلی
+pveperf /var/lib/vz
+df -h | awk 'NR>1 && $5+0>85'           # هر پارتیشن > 85%
+lvs -o lv_name,data_percent | awk '$2>75'
+
+# ---- Corosync ----
+corosync-cfgtool -s
+corosync-quorumtool -s
+journalctl -u corosync -n 50
+
+# ---- Ceph ----
+ceph health
+ceph -s | head -20
+
+# ---- VM/CT ----
+qm list | awk '$3=="running"'
+pct list | awk '$2=="running"'
+
+# ---- تسک‌های ناموفق ۲۴ ساعت ----
+pvesh get /nodes/$(hostname -s)/tasks --limit 200 --output-format json \
+  | python3 -c "
+import sys,json,time
+now=time.time()
+for t in json.load(sys.stdin):
+    if t.get('status')=='stopped' and now-t.get('starttime',0)<86400:
+        es=t.get('exitstatus','')
+        if es and es!='OK' and 'WARNINGS' not in es:
+            print(t.get('upid','?')[:80], es[:60])
+"
+
+۱۵) Troubleshooting — One-Liners
+bash
+
+# ---- VM در حال اجراست یا نه؟ ----
+qm status 100 | grep -q running
+
+# ---- همه lock ها ----
+for v in $(qm list | awk 'NR>1{print $1}'); do
+  l=$(qm config $v | grep '^lock:' | awk '{print $2}')
+  [ -n "$l" ] && echo "vmid=$v lock=$l"
+done
+
+# ---- تسک‌های stuck (بیش از ۵ دقیقه) ----
+pvesh get /nodes/$(hostname -s)/tasks --limit 100 --output-format json \
+  | python3 -c "
+import sys,json,time
+now=time.time()
+for t in json.load(sys.stdin):
+    if t.get('status')=='running' and now-t.get('starttime',now)>300:
+        print(t['upid'], t.get('type'))
+"
+
+# ---- NTP ----
+timedatectl show -p NTPSynchronized --value
+chronyc tracking | grep "System time"
+
+# ---- SSH بین نودها ----
+for n in $(pvecm nodes | awk 'NR>1{print $3}'); do
+  [ "$n" = "$(hostname -s)" ] && continue
+  ssh -o BatchMode=yes -o ConnectTimeout=3 root@$n hostname \
+    && echo "OK $n" || echo "FAIL $n"
+done
+
+# ---- Disk usage per VM ----
+for v in $(qm list | awk 'NR>1{print $1}'); do
+  echo "vmid=$v"
+  qm config $v | grep -E '^(scsi|virtio|sata)[0-9]+:'
+done
+
+# ---- orphan disks (VM حذف شده، disk مانده) ----
+live=$(qm list | awk 'NR>1{print $1}')
+for s in $(pvesm status -format yaml | awk '/^- storage:/{print $3}'); do
+  pvesm list "$s" 2>/dev/null | awk '/vm-[0-9]+-disk/ {print $1}' | while read vol; do
+    id=$(echo $vol | grep -oE 'vm-[0-9]+' | cut -d- -f2)
+    echo "$live" | grep -qx "$id" || echo "ORPHAN: $vol"
+  done
+done
+
+۱۶) سرویس‌ها — Restart ترتیب امن
+bash
+
+# ---- ترتیب مهم! ----
+systemctl restart pve-cluster       # اول
+sleep 2
+systemctl restart corosync          # دوم
+systemctl restart pvestatd
+systemctl restart pvedaemon
+systemctl restart pveproxy
+
+# ---- پنل 500 ----
+journalctl -u pveproxy -n 100
+apt --fix-broken install
+apt dist-upgrade
+systemctl restart pveproxy pvedaemon pvestatd
+
+# ---- pvestatd crash loop ----
+journalctl -u pvestatd -n 50
+pvesm status                         # storage معیوب را پیدا کنید
+# /etc/pve/storage.cfg → disable 1 برای storage معیوب
+
+۱۷) آپدیت و نگهداری
+bash
+
+# ---- آپدیت ----
+apt update
+apt dist-upgrade                     # نه upgrade!
+apt --fix-broken install
+
+# ---- repo ----
+cat /etc/apt/sources.list.d/pve-*.list
+# enterprise (نیاز به subscription):
+# deb https://enterprise.proxmox.com/debian/pve bookworm pve-enterprise
+# no-subscription:
+# deb http://download.proxmox.com/debian/pve bookworm pve-no-subscription
+
+# ---- kernel ----
+proxmox-boot-tool status
+proxmox-boot-tool refresh
+proxmox-boot-tool kernel list
+update-initramfs -u -k all
+
+# ---- reboot ----
+# گراب: انتخاب kernel قبلی برای rollback
+reboot
+
+# ---- پاک‌سازی ----
+journalctl --vacuum-size=500M
+apt autoremove --purge
+find /var/lib/vz/dump -mtime +30 -delete
+
+۱۸) فایل‌های کلیدی
+text
+
+/etc/pve/storage.cfg                            storageها
+/etc/pve/datacenter.cfg                         تنظیمات مرکز
+/etc/pve/user.cfg                               کاربران
+/etc/pve/priv/token.cfg                         توکن‌ها (محرمانه!)
+/etc/pve/corosync.conf                          corosync
+/etc/pve/nodes/<node>/qemu-server/<vmid>.conf   کانفیگ VM
+/etc/pve/nodes/<node>/lxc/<ctid>.conf           کانفیگ CT
+/etc/pve/firewall/cluster.fw                    فایروال
+/etc/pve/ha/resources.cfg                       HA
+/etc/pve/jobs.cfg                               backup jobs
+/etc/network/interfaces                          شبکه
+/etc/hosts                                      ⚠️ IP نود نه 127.0.0.1
+/var/log/pve/tasks/                             تسک‌ها
+/var/log/pveproxy/access.log                    لاگ API
+/etc/pve/pve-root-ca.pem                        CA کلید
+/etc/pve/local/pve-ssl.pem                      SSL گواهی
+
+۱۹) Automation Snippets
+Terraform (Provider: bpg/proxmox)
+hcl
+
+provider "proxmox" {
+  endpoint  = "https://10.0.0.11:8006/"
+  api_token = "automation@pve!ansible=xxx-xxx"
+  insecure  = false
+}
+
+resource "proxmox_virtual_environment_vm" "web" {
+  name      = "web-01"
+  node_name = "pve1"
+  clone {
+    vm_id = 9000
+    full  = true
+  }
+  cpu    { cores = 2 }
+  memory { dedicated = 2048 }
+  initialization {
+    ip_config { ipv4 { address = "10.0.0.100/24"; gateway = "10.0.0.1" } }
+    user_account { username = "ubuntu"; keys = [file("~/.ssh/id_rsa.pub")] }
+  }
+  lifecycle { prevent_destroy = true }
+}
+
+Ansible (Collection: community.proxmox)
+yaml
+
+- hosts: pve_cluster
+  tasks:
+    - name: Clone VM
+      community.general.proxmox_kvm:
+        api_host: "{{ pve_host }}"
+        api_user: "{{ pve_user }}"
+        api_token_id: "{{ pve_token_name }}"
+        api_token_secret: "{{ pve_token }}"
+        clone: 9000
+        vmid: 100
+        name: web-01
+        node: pve1
+        full: true
+        state: started
+
+Python (proxmoxer)
+python
+
+from proxmoxer import ProxmoxAPI
+pve = ProxmoxAPI("10.0.0.11", user="automation@pve",
+                 token_name="ansible", token_value="xxx-xxx",
+                 verify_ssl=True)
+upid = pve.nodes("pve1").qemu(100).status.start.post()
+
+Docker / k8s — Talk to API directly
+bash
+
+# در GitHub Actions / GitLab CI
+curl -sf -H "Authorization: PVEAPIToken=${PVE_USER}!${PVE_TOKEN_NAME}=${PVE_TOKEN}" \
+  "${PVE_URL}/nodes/pve1/qemu/100/status/current"
+
+۲۰) Safe Defaults — قوانین DevOps
+#	قاعده	چرا
+۱	همیشه --full 1 در clone	linked clone شکننده است
+۲	همیشه --purge 1 در destroy	بدون آن دیسک orphan می‌ماند
+۳	همیشه wait_task با check exitstatus == "OK"	status == stopped کافی نیست
+۴	قبل از هر تغییر، snapshot	rollback سریع
+۵	API Token نه پسورد	2FA-safe، قابل revoke
+۶	ACL مستقیم به token بدهید	privsep پیش‌فرض = بدون دسترسی
+۷	NTP قبل از هر کار cluster/ceph	علت پنهان ۸۰٪ مشکلات
+۸	backup قبل از destroy	last line of defense
+۹	prevent_destroy در Terraform	جلوگیری از disaster
+۱۰	--bwlimit در migration/backup	جلوگیری از اشباع شبکه
+۱۱	monitor: quorum + NTP + thin pool + backup	preemptive
+۱۲	apt dist-upgrade نه apt upgrade	Proxmox نسخه‌ها را دقیق pin کرده
+۱۳	قبل از upgrade نود Ceph: noout + norebalance	عدم بازآرایی همزمان
+۱۴	serial: 1 در Ansible maintenance	یکی‌یکی برای عدم قطعی
+۱۵	هرگز verify=False در production	CA را trust کنید
+۲۱) مسیرهای سریع — Decision Tree
+text
+
+VM استارت نمی‌شود؟
+├─ status=stopped بدون خطا؟ → journalctl -u qemu-server@<vmid>
+├─ lock دارد؟               → qm unlock <vmid>
+├─ no bootable device؟      → qm set <vmid> --boot order=scsi0
+├─ ISO وجود ندارد؟          → qm set <vmid> --ide2 none
+└─ KVM error؟               → egrep -c '(vmx|svm)' /proc/cpuinfo
+
+پنل 500؟
+├─ pveproxy down؟           → systemctl restart pveproxy
+├─ apt broken؟              → apt --fix-broken install
+└─ mismatch version؟        → dpkg -l | grep pve-manager
+
+Migration fail؟
+├─ MTU؟                     → ping -M do -s 8972 pve2
+├─ shared storage نیست؟    → qm migrate --with-local-disks
+├─ PCI passthrough؟         → shutdown + migrate + start
+└─ bwlimit صفر؟            → --bwlimit 500000
+
+API 403؟
+├─ privsep=1 بدون ACL؟    → pveum acl modify /vms --tokens ...
+├─ user درست نیست؟         → pveum user list
+└─ realm اشتباه؟           → user@**pam** vs user@**pve**
+
+Ceph HEALTH_WARN؟
+├─ clock skew؟             → chronyc tracking
+├─ nearfull؟               → ceph osd df, reweight
+├─ inconsistent pg؟        → ceph pg repair <pgid>
+└─ slow ops؟               → ceph osd perf
+
+۲۲) Cron پیشنهادی (Production)
+cron
+
+# هر ۱۵ دقیقه: چک‌های سبک (فقط اگر مشکل بود، هشدار)
+*/15 * * * * root /usr/local/sbin/pvcheck.sh 1 5 7 19 || send-alert
+
+# روزانه ۳ صبح: بکاپ + بکاپ health
+0 3 * * * root vzdump --all --exclude 9000 --storage backup-store --mode snapshot --compress zstd --prune-backups keep-daily=7,keep-weekly=4
+0 5 * * * root /usr/local/sbin/pvcheck.sh 10 || send-alert
+
+# هفتگی: cleanup orphan
+0 4 * * 0 root /usr/local/sbin/pvcheck.sh 18 fix --yes
+
+۲۳) Cheat-Sheet در یک نگاه
+text
+
+┌─ Lifecycle ─────────────────────┐  ┌─ Troubleshoot ────────────────────┐
+│ create → clone → start → snapshot│  │ qm unlock / status / config       │
+│ → stop → destroy                 │  │ journalctl -u <service>           │
+└──────────────────────────────────┘  └───────────────────────────────────┘
+
+┌─ Info ──────────────────────────┐  ┌─ API ────────────────────────────┐
+│ qm list / config / status        │  │ pvesh get /nodes                 │
+│ pct list / config                │  │ curl -H "Authorization:..."      │
+│ pvesm status / list              │  │ pveum acl modify                 │
+│ pvecm status / nodes             │  └───────────────────────────────────┘
+└──────────────────────────────────┘
+
+┌─ Backup ────────────────────────┐  ┌─ Health ─────────────────────────┐
+│ vzdump → prune → restore         │  │ quorum + NTP + thin pool         │
+│ qmrestore / pct restore          │  │ storage active + backup fresh    │
+└──────────────────────────────────┘  └──────────────────────────────────┘
+
+┌─ Ports ─────────────────────────┐  ┌─ Files ──────────────────────────┐
+│ 8006 panel/API                   │  │ /etc/pve/storage.cfg             │
+│ 3128 SPICE proxy                 │  │ /etc/pve/nodes/<n>/qemu-server/  │
+│ 5900-6100 VNC                    │  │ /etc/pve/user.cfg                │
+│ 5405-5412 UDP corosync           │  │ /etc/network/interfaces          │
+│ 6789/3300 ceph mon               │  │ /etc/pve/pve-root-ca.pem         │
+└──────────────────────────────────┘  └──────────────────────────────────┘
+
+توصیه نهایی
+
+برای DevOps: این cheat sheet را در ~/.local/share/cheat/pve بگذارید و با cheat صدا بزنید:
+bash
+
+cheat pve             # همه
+cheat pve -s backup   # فقط بخش backup
+cheat pve -s trouble  # فقط troubleshooting
+
+یا با tldr: هر دستور رو با tldr qm، tldr pvesm مستقیم ببینید.
+
+یا به‌عنوان یک Makefile در repo تیم: هر بلوک را به یک target تبدیل کنید. تیم DevOps فقط make vm-create, make backup صدا می‌زند — هیچ‌کس دستور را حفظ نمی‌کند، همه یک قرارداد دارند.
+
+اگر بخواهید می‌توانم این cheat sheet را به‌صورت:
+
+    فایل PDF تک‌صفحه‌ای با LaTeX
+
+    **فایل cheat ** قابل نصب با cheat pve
+
+    tldr pages سفارشی برای دستورات PVE که در tldr نیستند
+
+    صفحه wiki/Notion با ساختار لینک‌دار
+
+تولید کنم. کدام را ترجیح می‌دهید؟
+This response is AI-generated, for reference only.

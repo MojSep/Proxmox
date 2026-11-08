@@ -1,0 +1,853 @@
+﻿پروژهٔ Ansible برای Proxmox VE با Default های امن
+ساختار پروژه
+text
+
+pve-ansible/
+├── ansible.cfg
+├── requirements.yml
+├── Makefile
+├── inventories/
+│   └── production/
+│       ├── hosts.yml
+│       └── group_vars/
+│           └── all/
+│               ├── vars.yml
+│               ├── vault.yml          # ansible-vault encrypted
+│               └── vms.yml            # تعریف VMها
+├── roles/
+│   ├── pve_preflight/                 # چک اتصال و سلامت قبل از هر کاری
+│   ├── pve_vm/                        # مدیریت چرخه عمر VM
+│   ├── pve_snapshot/                  # اسنپ‌شات
+│   ├── pve_backup/                    # vzdump + prune
+│   ├── pve_healthcheck/               # چک‌های سلامت
+│   └── pve_network/                   # bridge / bond
+├── playbooks/
+│   ├── site.yml                       # preflight + healthcheck
+│   ├── provision.yml                  # ساخت VM از تعریف YAML
+│   ├── destroy.yml                    # حذف امن با تأیید
+│   ├── backup.yml                     # بکاپ زمان‌بندی‌شده
+│   ├── snapshot.yml                   # snapshot/rollback
+│   ├── maintenance.yml                # drain نود + آپدیت
+│   └── rotate_tokens.yml              # چرخش API Token
+└── filter_plugins/
+    └── pve_filters.py
+
+۱) ansible.cfg
+ini
+
+[defaults]
+inventory              = inventories/production/hosts.yml
+host_key_checking      = False
+retry_files_enabled    = False
+stdout_callback        = yaml
+callbacks_enabled      = profile_tasks, timer
+gathering              = smart
+fact_caching           = jsonfile
+fact_caching_connection= .cache/facts
+fact_caching_timeout   = 3600
+interpreter_python     = auto_silent
+collections_path       = ./collections:~/.ansible/collections:/usr/share/ansible/collections
+deprecation_warnings   = False
+any_errors_fatal       = True
+force_handlers         = True
+vault_password_file    = .vault_pass        # chmod 600
+
+[persistent_connection]
+command_timeout = 60
+connect_timeout = 30
+
+[ssh_connection]
+pipelining  = True
+control_path= /tmp/ansible-ssh-%%h-%%p-%%r
+
+    .vault_pass را حتماً chmod 600 کنید و از repo بیرون نگه دارید (در .gitignore).
+
+۲) requirements.yml
+yaml
+
+---
+collections:
+  - name: community.general
+    version: ">=8.0.0"
+  - name: community.proxmox
+    version: ">=1.0.0"
+  - name: ansible.posix
+    version: ">=1.5.0"
+
+نصب:
+bash
+
+ansible-galaxy collection install -r requirements.yml -p ./collections
+
+۳) inventories/production/hosts.yml
+yaml
+
+all:
+  vars:
+    ansible_user: root
+    ansible_python_interpreter: /usr/bin/python3
+    ansible_ssh_common_args: '-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null'
+  children:
+
+    # یک نقطهٔ API برای کل کلاستر (اتصال از local)
+    pve_api:
+      hosts:
+        pve_cluster:
+          ansible_connection: local
+          pve_api_host: "{{ lookup('env', 'PVE_HOST') | default('10.0.0.11', true) }}"
+
+    # نودهای فیزیکی برای عملیات SSH (network, upgrade, systemd)
+    pve_nodes:
+      hosts:
+        pve1: { ansible_host: 10.0.0.11, pve_node: pve1 }
+        pve2: { ansible_host: 10.0.0.12, pve_node: pve2 }
+        pve3: { ansible_host: 10.0.0.13, pve_node: pve3 }
+
+۴) Safe Defaults — group_vars/all/vars.yml
+
+این فایل قلب پروژه است. هر مقدار توضیح دارد و پیش‌فرض‌ها محافظه‌کارانه‌اند.
+yaml
+
+---
+# ============================================================
+#  API Connection — هرگز در کد ننویسید
+# ============================================================
+pve_api_host: "{{ pve_api_host | default('CHANGE_ME') }}"
+pve_api_user: "automation@pve"              # باید در PVE وجود داشته باشد
+pve_api_token_id: "ansible"                 # نام توکن
+pve_api_token_secret: "{{ vault_pve_api_token_secret }}"
+
+# SSL را هرگز به false ندهید مگر در lab
+pve_validate_certs: true
+# اگر گواهی self-signed است، فایل CA را بدهید:
+pve_ca_path: ""                             # مثال: /etc/ssl/certs/pve-ca.crt
+
+# ============================================================
+#  Behavior Defaults — محافظه‌کارانه
+# ============================================================
+# هرگز بدون تأیید صریح، VM حذف نمی‌شود
+pve_confirm_destroy: false
+
+# لیست VMهایی که هیچ‌وقت نباید خودکار لمس شوند
+pve_protected_vmids:
+  - 100     # مثال: DB اصلی
+  - 9000    # template ها (۹۰۰۰–۹۹۹۹)
+
+# قبل از هر عملیات مخرب، بکاپ بگیر
+pve_backup_before_destroy: true
+pve_backup_before_upgrade: true
+
+# timeout ها
+pve_task_timeout: 600                        # ثانیه
+pve_shutdown_timeout: 120                    # graceful shutdown
+pve_migrate_timeout: 1800
+
+# wait برای تسک‌ها — همیشه true در production
+pve_wait_for_task: true
+pve_task_poll_interval: 2
+
+# حالت پیش‌فرض برای عملیات (present = ایدمپوتنت، بدون استارت)
+pve_vm_default_state: present                # present | started | stopped
+
+# default های ساخت VM — حداقل منابع
+pve_default_cores: 2
+pve_default_memory: 2048                     # MB
+pve_default_disk_size: "20G"
+pve_default_storage: "local-lvm"
+pve_default_bridge: "vmbr0"
+pve_default_ostype: "l26"
+pve_default_net_model: "virtio"
+pve_default_scsi: "virtio-scsi-pci"
+
+# ============================================================
+#  Backup Defaults
+# ============================================================
+pve_backup_storage: "backup-store"
+pve_backup_mode: "snapshot"                  # snapshot | suspend | stop
+pve_backup_compress: "zstd"
+pve_backup_bwlimit: 0                        # KB/s، 0 = بدون محدودیت
+pve_backup_ionice: 7
+pve_backup_prune:
+  - "keep-daily=7"
+  - "keep-weekly=4"
+  - "keep-monthly=6"
+
+# ============================================================
+#  Healthcheck Thresholds
+# ============================================================
+pve_disk_warn_pct: 85
+pve_disk_crit_pct: 95
+pve_thin_warn_pct: 75
+pve_thin_crit_pct: 90
+pve_ntp_max_offset: 1.0
+pve_backup_max_age_hours: 48
+
+# ============================================================
+#  Safety Guards
+# ============================================================
+# پیش از هر عملیات خطرناک، پرامپت تأیید
+pve_require_confirmation: true
+
+# حداکثر تعداد VM که به‌صورت batch ساخته/حذف می‌شوند
+pve_max_batch_size: 5
+
+# نودهایی که در حالت maintenance هستند (drain شده‌اند)
+pve_maintenance_nodes: []
+
+۵) group_vars/all/vault.yml (رمزنگاری‌شده)
+bash
+
+ansible-vault create inventories/production/group_vars/all/vault.yml
+
+محتوا:
+yaml
+
+vault_pve_api_token_secret: "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+
+۶) group_vars/all/vms.yml — تعریف VMها
+
+این فایل «منبع حقیقت» است. هر VM فقط با اضافه‌کردن یک آیتم ساخته/به‌روز می‌شود:
+yaml
+
+pve_vms:
+  - vmid: 110
+    name: web-01
+    node: pve1
+    cores: 2
+    memory: 2048
+    disk_size: "20G"
+    storage: local-lvm
+    bridge: vmbr0
+    ip: "10.0.0.110/24"
+    gateway: "10.0.0.1"
+    template: "ubuntu-2204-template"
+    tags: [web, prod]
+    state: started
+
+  - vmid: 111
+    name: app-01
+    node: pve2
+    cores: 4
+    memory: 4096
+    disk_size: "40G"
+    storage: local-lvm
+    bridge: vmbr0
+    ip: "10.0.0.111/24"
+    gateway: "10.0.0.1"
+    template: "ubuntu-2204-template"
+    tags: [app, prod]
+    state: started
+
+۷) نقش pve_preflight — چک اتصال و سلامت
+
+roles/pve_preflight/tasks/main.yml:
+yaml
+
+---
+- name: Verify API credentials
+  ansible.builtin.uri:
+    url: "https://{{ pve_api_host }}:8006/api2/json/version"
+    method: GET
+    headers:
+      Authorization: "PVEAPIToken={{ pve_api_user }}!{{ pve_api_token_id }}={{ pve_api_token_secret }}"
+    validate_certs: "{{ pve_validate_certs }}"
+    ca_path: "{{ pve_ca_path | default(omit) }}"
+    timeout: 15
+    status_code: 200
+  register: pve_version
+  retries: 3
+  delay: 2
+  until: pve_version.status == 200
+
+- name: Show PVE version
+  ansible.builtin.debug:
+    msg: "PVE {{ pve_version.json.data.version }} ({{ pve_version.json.data.release }})"
+
+- name: Check cluster quorum
+  ansible.builtin.uri:
+    url: "https://{{ pve_api_host }}:8006/api2/json/cluster/status"
+    headers:
+      Authorization: "PVEAPIToken={{ pve_api_user }}!{{ pve_api_token_id }}={{ pve_api_token_secret }}"
+    validate_certs: "{{ pve_validate_certs }}"
+    ca_path: "{{ pve_ca_path | default(omit) }}"
+  register: pve_cluster_status
+
+- name: Fail if no quorum
+  ansible.builtin.assert:
+    that:
+      - item.type == 'cluster'
+      - item.quorate | default(0) | int == 1
+    fail_msg: "CLUSTER HAS NO QUORUM — aborting all operations"
+    success_msg: "Quorum OK"
+  loop: "{{ pve_cluster_status.json.data }}"
+  when: item.type == 'cluster'
+  loop_control:
+    label: "quorum check"
+
+- name: Record quorum fact
+  ansible.builtin.set_fact:
+    pve_quorate: true
+    pve_nodes_online: >-
+      {{ pve_cluster_status.json.data
+         | selectattr('type','eq','node')
+         | selectattr('online','eq',1)
+         | map(attribute='name') | list }}
+
+- name: Ensure backup storage exists
+  ansible.builtin.assert:
+    that:
+      - pve_backup_storage is defined
+    fail_msg: "pve_backup_storage is not defined"
+  when: pve_backup_before_destroy | bool or pve_backup_before_upgrade | bool
+
+roles/pve_preflight/defaults/main.yml:
+yaml
+
+---
+pve_preflight_skip_quorum_check: false
+
+۸) نقش pve_vm — چرخه عمر VM
+
+roles/pve_vm/defaults/main.yml:
+yaml
+
+---
+# هرگز override نکنید مگر در role دیگر
+pve_vm_allow_destroy: "{{ pve_confirm_destroy }}"
+pve_vm_force: false
+pve_vm_graceful_shutdown: true
+
+roles/pve_vm/tasks/main.yml:
+yaml
+
+---
+- name: Validate VM definitions
+  ansible.builtin.assert:
+    that:
+      - vm.vmid is defined
+      - vm.name is defined
+      - vm.node is defined
+    fail_msg: "VM definition missing required fields: {{ vm | default({}) }}"
+  loop: "{{ pve_vms }}"
+  loop_control:
+    loop_var: vm
+    label: "{{ vm.name | default('unnamed') }}"
+
+- name: Create / update VM
+  community.general.proxmox_kvm:
+    api_host: "{{ pve_api_host }}"
+    api_user: "{{ pve_api_user }}"
+    api_token_id: "{{ pve_api_token_id }}"
+    api_token_secret: "{{ pve_api_token_secret }}"
+    validate_certs: "{{ pve_validate_certs }}"
+    node: "{{ vm.node }}"
+    vmid: "{{ vm.vmid }}"
+    name: "{{ vm.name }}"
+    state: "{{ vm.state | default(pve_vm_default_state) }}"
+    cores: "{{ vm.cores | default(pve_default_cores) }}"
+    memory: "{{ vm.memory | default(pve_default_memory) }}"
+    ostype: "{{ vm.ostype | default(pve_default_ostype) }}"
+    scsihw: "{{ pve_default_scsi }}"
+    net:
+      net0: "{{ pve_default_net_model }},bridge={{ vm.bridge | default(pve_default_bridge) }}"
+    ipconfig:
+      ipconfig0: >-
+        ip={{ vm.ip }}{% if vm.gateway is defined %},gw={{ vm.gateway }}{% endif %}
+    ide:
+      ide2: "{{ vm.template_storage | default('local') }}:iso/{{ vm.template }}.iso,media=cdrom"
+    timeout: "{{ pve_task_timeout }}"
+  loop: "{{ pve_vms }}"
+  loop_control:
+    loop_var: vm
+    label: "{{ vm.name }} (vmid={{ vm.vmid }})"
+  when: vm.state | default(pve_vm_default_state) != 'absent'
+
+- name: Refuse to destroy protected VMs
+  ansible.builtin.assert:
+    that:
+      - vm.vmid | int not in (pve_protected_vmids | map('int') | list)
+      - pve_vm_allow_destroy | bool
+    fail_msg: "REFUSING to destroy vmid={{ vm.vmid }} ({{ vm.name }}): protected or confirmation missing"
+    success_msg: "Allowed to destroy vmid={{ vm.vmid }}"
+  loop: "{{ pve_vms | selectattr('state','defined') | selectattr('state','eq','absent') | list }}"
+  loop_control:
+    loop_var: vm
+    label: "{{ vm.name | default(vm.vmid) }}"
+
+- name: Backup before destroy (safety net)
+  ansible.builtin.include_role:
+    name: pve_backup
+  vars:
+    pve_backup_vmids: ["{{ vm.vmid }}"]
+    pve_backup_reason: "pre-destroy"
+  loop: "{{ pve_vms | selectattr('state','defined') | selectattr('state','eq','absent') | list }}"
+  loop_control:
+    loop_var: vm
+  when:
+    - pve_backup_before_destroy | bool
+    - vm.vmid | int not in (pve_protected_vmids | map('int') | list)
+
+- name: Destroy VM (only if explicitly requested)
+  community.general.proxmox_kvm:
+    api_host: "{{ pve_api_host }}"
+    api_user: "{{ pve_api_user }}"
+    api_token_id: "{{ pve_api_token_id }}"
+    api_token_secret: "{{ pve_api_token_secret }}"
+    validate_certs: "{{ pve_validate_certs }}"
+    node: "{{ vm.node }}"
+    vmid: "{{ vm.vmid }}"
+    state: absent
+    force: "{{ pve_vm_force }}"
+  loop: "{{ pve_vms | selectattr('state','defined') | selectattr('state','eq','absent') | list }}"
+  loop_control:
+    loop_var: vm
+    label: "{{ vm.name | default(vm.vmid) }}"
+  when:
+    - pve_vm_allow_destroy | bool
+    - vm.vmid | int not in (pve_protected_vmids | map('int') | list)
+
+۹) نقش pve_snapshot
+
+roles/pve_snapshot/tasks/main.yml:
+yaml
+
+---
+- name: Create snapshot
+  community.general.proxmox_snap:
+    api_host: "{{ pve_api_host }}"
+    api_user: "{{ pve_api_user }}"
+    api_token_id: "{{ pve_api_token_id }}"
+    api_token_secret: "{{ pve_api_token_secret }}"
+    validate_certs: "{{ pve_validate_certs }}"
+    hostname: "{{ item.hostname }}"
+    vmid: "{{ item.vmid }}"
+    snapname: "{{ item.snapname }}"
+    description: "{{ item.description | default('auto-snapshot by ansible ' + ansible_date_time.iso8601) }}"
+    state: present
+    timeout: "{{ pve_task_timeout }}"
+  loop: "{{ pve_snapshot_targets | default([]) }}"
+
+- name: Rollback snapshot
+  community.general.proxmox_snap:
+    api_host: "{{ pve_api_host }}"
+    api_user: "{{ pve_api_user }}"
+    api_token_id: "{{ pve_api_token_id }}"
+    api_token_secret: "{{ pve_api_token_secret }}"
+    validate_certs: "{{ pve_validate_certs }}"
+    hostname: "{{ item.hostname }}"
+    vmid: "{{ item.vmid }}"
+    snapname: "{{ item.snapname }}"
+    state: rollback
+  loop: "{{ pve_snapshot_rollbacks | default([]) }}"
+  when: pve_snapshot_rollbacks | default([]) | length > 0
+
+roles/pve_snapshot/defaults/main.yml:
+yaml
+
+---
+pve_snapshot_targets: []
+pve_snapshot_rollbacks: []
+
+۱۰) نقش pve_backup — بکاپ با Prune
+
+roles/pve_backup/tasks/main.yml:
+yaml
+
+---
+- name: Validate backup storage is configured
+  ansible.builtin.uri:
+    url: "https://{{ pve_api_host }}:8006/api2/json/storage/{{ pve_backup_storage }}"
+    headers:
+      Authorization: "PVEAPIToken={{ pve_api_user }}!{{ pve_api_token_id }}={{ pve_api_token_secret }}"
+    validate_certs: "{{ pve_validate_certs }}"
+  register: _bs
+  failed_when: _bs.status != 200
+  changed_when: false
+
+- name: Trigger vzdump via API
+  ansible.builtin.uri:
+    url: "https://{{ pve_api_host }}:8006/api2/json/nodes/{{ item.node }}/vzdump"
+    method: POST
+    headers:
+      Authorization: "PVEAPIToken={{ pve_api_user }}!{{ pve_api_token_id }}={{ pve_api_token_secret }}"
+    body_format: form-urlencoded
+    body:
+      vmid: "{{ item.vmid }}"
+      storage: "{{ pve_backup_storage }}"
+      mode: "{{ pve_backup_mode }}"
+      compress: "{{ pve_backup_compress }}"
+      bwlimit: "{{ pve_backup_bwlimit }}"
+      ionice: "{{ pve_backup_ionice }}"
+      prune-backups: "{{ pve_backup_prune | join(',') }}"
+      notes-template: "ansible-{{ pve_backup_reason | default('scheduled') }}"
+    validate_certs: "{{ pve_validate_certs }}"
+    status_code: 200
+  loop: "{{ _backup_targets }}"
+  loop_control:
+    label: "{{ item.vmid }}"
+  register: _backup_tasks
+  when: pve_backup_vmids | default([]) | length > 0
+
+- name: Wait for backup tasks to complete
+  ansible.builtin.uri:
+    url: "https://{{ pve_api_host }}:8006/api2/json/nodes/{{ item.item.node }}/tasks/{{ item.json.data }}/status"
+    headers:
+      Authorization: "PVEAPIToken={{ pve_api_user }}!{{ pve_api_token_id }}={{ pve_api_token_secret }}"
+    validate_certs: "{{ pve_validate_certs }}"
+  register: _bt_status
+  until: _bt_status.json.data.status == 'stopped'
+  retries: "{{ (pve_task_timeout / pve_task_poll_interval) | int }}"
+  delay: "{{ pve_task_poll_interval }}"
+  loop: "{{ _backup_tasks.results | default([]) }}"
+  loop_control:
+    label: "task {{ item.json.data | default('?') }}"
+  when: pve_wait_for_task | bool
+
+roles/pve_backup/vars/main.yml:
+yaml
+
+---
+# ساخت لیست هدف‌ها از pve_vms اگر pve_backup_vmids داده نشده
+_backup_targets: >-
+  {{ (pve_backup_vmids | default([]))
+     | map('community.general.json_query', 'vmid') | list }}
+
+    در پروژهٔ واقعی بهتر است pve_backup_vmids را به‌صورت لیست آیتم‌های {vmid, node} بدهید تا _backup_targets را مستقیم استفاده کنید. نسخهٔ ساده‌شده در pve_backup_vmids استفاده می‌شود.
+
+۱۱) نقش pve_healthcheck — پورت‌شده از Bash
+
+roles/pve_healthcheck/tasks/main.yml:
+yaml
+
+---
+- name: Query cluster quorum
+  ansible.builtin.uri:
+    url: "https://{{ pve_api_host }}:8006/api2/json/cluster/status"
+    headers:
+      Authorization: "PVEAPIToken={{ pve_api_user }}!{{ pve_api_token_id }}={{ pve_api_token_secret }}"
+    validate_certs: "{{ pve_validate_certs }}"
+  register: _hc_cluster
+  changed_when: false
+
+- name: Extract quorum
+  ansible.builtin.set_fact:
+    _hc_quorate: >-
+      {{ _hc_cluster.json.data
+         | selectattr('type','eq','cluster')
+         | map(attribute='quorate', default=0) | first | int == 1 }}
+
+- name: Query storage status per node
+  ansible.builtin.uri:
+    url: "https://{{ pve_api_host }}:8006/api2/json/nodes/{{ item }}/storage"
+    headers:
+      Authorization: "PVEAPIToken={{ pve_api_user }}!{{ pve_api_token_id }}={{ pve_api_token_secret }}"
+    validate_certs: "{{ pve_validate_certs }}"
+  loop: "{{ pve_nodes_online | default([]) }}"
+  register: _hc_storage
+  changed_when: false
+
+- name: Query failed tasks (24h) per node
+  ansible.builtin.uri:
+    url: "https://{{ pve_api_host }}:8006/api2/json/nodes/{{ item }}/tasks?limit=200&errors=1"
+    headers:
+      Authorization: "PVEAPIToken={{ pve_api_user }}!{{ pve_api_token_id }}={{ pve_api_token_secret }}"
+    validate_certs: "{{ pve_validate_certs }}"
+  loop: "{{ pve_nodes_online | default([]) }}"
+  register: _hc_tasks
+  changed_when: false
+
+- name: Run shell-level checks (NTP, disk, thin, ceph, corosync)
+  ansible.builtin.shell: |
+    set -u
+    out=""
+    df -h --output=pcent,target | awk 'NR>1 {gsub("%","",$1); if($1>={{ pve_disk_warn_pct }}) out=out"DISK:"$2"="$1"% "; END {print out}'
+    if command -v lvs >/dev/null 2>&1; then
+      lvs --noheadings -o lv_name,data_percent | awk -v w={{ pve_thin_warn_pct }} '$2+0>=w {print "THIN:"$1"="$2"%"}'
+    fi
+    if command -v ceph >/dev/null 2>&1; then
+      ceph health 2>/dev/null | grep -qv HEALTH_OK && echo "CEPH:$(ceph health 2>/dev/null)"
+    fi
+    if command -v corosync-cfgtool >/dev/null 2>&1; then
+      corosync-cfgtool -s 2>&1 | grep -qiE "FAULTY|LINK DOWN" && echo "COROSYNC:fault"
+    fi
+    timedatectl show -p NTPSynchronized --value 2>/dev/null | grep -q yes || echo "NTP:not-synced"
+  args:
+    executable: /bin/bash
+  register: _hc_shell
+  changed_when: false
+  loop: "{{ groups['pve_nodes'] }}"
+  loop_control:
+    label: "{{ item }}"
+
+- name: Compute health summary
+  ansible.builtin.set_fact:
+    pve_health:
+      quorate: "{{ _hc_quorate }}"
+      storage_issues: >-
+        {{ _hc_storage.results | default([])
+           | map(attribute='json.data') | flatten
+           | selectattr('active','eq',0) | map(attribute='storage') | list }}
+      failed_tasks_24h: >-
+        {{ _hc_tasks.results | default([])
+           | map(attribute='json.data') | flatten | length }}
+      shell_warnings: >-
+        {{ _hc_shell.results | default([])
+           | map(attribute='stdout') | select('ne','') | list }}
+
+- name: Print health summary
+  ansible.builtin.debug:
+    var: pve_health
+
+- name: Fail if healthcheck has critical issues
+  ansible.builtin.assert:
+    that:
+      - pve_health.quorate | bool
+      - pve_health.storage_issues | length == 0
+    fail_msg: "HEALTHCHECK FAILED: {{ pve_health }}"
+  when: pve_healthcheck_fail_on_critical | default(true)
+
+۱۲) Playbooks
+playbooks/site.yml
+yaml
+
+---
+- name: Preflight & healthcheck
+  hosts: pve_cluster
+  gather_facts: false
+  roles:
+    - role: pve_preflight
+    - role: pve_healthcheck
+
+playbooks/provision.yml
+yaml
+
+---
+- name: Provision VMs from definition
+  hosts: pve_cluster
+  gather_facts: false
+  serial: "{{ pve_max_batch_size }}"
+  pre_tasks:
+    - import_role: { name: pve_preflight }
+  roles:
+    - role: pve_vm
+
+اجرا:
+bash
+
+ansible-playbook playbooks/provision.yml
+# فقط چک کن چه می‌شود:
+ansible-playbook playbooks/provision.yml --check --diff
+
+playbooks/destroy.yml
+yaml
+
+---
+- name: Safe destroy of VMs (requires explicit confirmation)
+  hosts: pve_cluster
+  gather_facts: false
+  vars_prompt:
+    - name: pve_confirm_destroy
+      prompt: "Type 'yes-destroy' to proceed with VM deletion"
+      private: false
+      default: "no"
+  pre_tasks:
+    - name: Abort if confirmation not given
+      ansible.builtin.assert:
+        that: pve_confirm_destroy == 'yes-destroy'
+        fail_msg: "Aborted. Confirmation must be exactly 'yes-destroy'."
+    - import_role: { name: pve_preflight }
+  roles:
+    - role: pve_vm
+  vars:
+    pve_vm_allow_destroy: true
+
+playbooks/backup.yml
+yaml
+
+---
+- name: Backup VMs
+  hosts: pve_cluster
+  gather_facts: false
+  pre_tasks:
+    - import_role: { name: pve_preflight }
+  tasks:
+    - name: Backup all non-template VMs
+      ansible.builtin.include_role:
+        name: pve_backup
+      vars:
+        pve_backup_vmids: >-
+          {{ (pve_vms | rejectattr('template','defined')
+              | map(attribute='vmid') | list)
+             if (pve_backup_vmids is not defined)
+             else pve_backup_vmids }}
+        pve_backup_reason: "scheduled"
+
+playbooks/snapshot.yml
+yaml
+
+---
+- name: Snapshot management
+  hosts: pve_cluster
+  gather_facts: false
+  tasks:
+    - name: Create pre-change snapshot on all prod VMs
+      ansible.builtin.include_role:
+        name: pve_snapshot
+      vars:
+        pve_snapshot_targets: >-
+          {{ pve_vms | selectattr('tags','contains','prod') | list
+             | map(attribute='vmid') | map('community.general.dict_kv','vmid')
+             | map('combine', {'hostname': item}) }}
+
+playbooks/maintenance.yml
+yaml
+
+---
+- name: Put node into maintenance and migrate VMs
+  hosts: pve_nodes
+  gather_facts: true
+  serial: 1                       # یکی‌یکی برای عدم قطعی
+  pre_tasks:
+    - name: Refuse if node already in maintenance
+      ansible.builtin.assert:
+        that: inventory_hostname not in pve_maintenance_nodes
+        fail_msg: "{{ inventory_hostname }} already in maintenance list"
+    - name: Confirm maintenance window
+      ansible.builtin.pause:
+        prompt: "Putting {{ inventory_hostname }} into maintenance. Continue? (yes/no)"
+      register: _maint
+    - name: Abort if not confirmed
+      ansible.builtin.assert:
+        that: _maint.user_input == 'yes'
+  tasks:
+    - name: Enable HA maintenance on node
+      ansible.builtin.command:
+        cmd: "ha-manager crm-command node-maintenance enable {{ inventory_hostname }}"
+      changed_when: true
+
+    - name: Wait for HA to migrate all VMs
+      ansible.builtin.command:
+        cmd: "ha-manager status --quiet"
+      register: _ha
+      until: _ha.rc == 0
+      retries: 60
+      delay: 15
+
+    - name: Apply OS updates (safe mode)
+      ansible.builtin.apt:
+        upgrade: dist
+        update_cache: true
+        autoremove: true
+      register: _upg
+
+    - name: Reboot if kernel changed
+      ansible.builtin.reboot:
+        reboot_timeout: 600
+        msg: "Reboot after kernel upgrade"
+      when: _upg.changed
+
+    - name: Disable maintenance
+      ansible.builtin.command:
+        cmd: "ha-manager crm-command node-maintenance disable {{ inventory_hostname }}"
+      changed_when: true
+
+۱۳) Makefile — wrapper امن
+makefile
+
+.PHONY: deps lint check site provision backup destroy snapshot maintenance vault-edit
+
+deps:
+	ansible-galaxy collection install -r requirements.yml -p ./collections
+
+lint:
+	ansible-lint --strict playbooks/ roles/
+
+check:
+	ansible-playbook playbooks/provision.yml --check --diff
+
+site:
+	ansible-playbook playbooks/site.yml
+
+provision:
+	ansible-playbook playbooks/provision.yml
+
+backup:
+	ansible-playbook playbooks/backup.yml
+
+destroy:
+	@echo "WARNING: destroys VMs marked state=absent"
+	@sleep 3
+	ansible-playbook playbooks/destroy.yml
+
+snapshot:
+	ansible-playbook playbooks/snapshot.yml
+
+maintenance:
+	ansible-playbook playbooks/maintenance.yml
+
+vault-edit:
+	ansible-vault edit inventories/production/group_vars/all/vault.yml
+
+۱۴) اصول Safe Defaults که این پروژه رعایت می‌کند
+اصل	پیاده‌سازی
+هیچ secret داخل کد نیست	API Token از vault.yml با ansible-vault
+SSL معتبر	pve_validate_certs: true پیش‌فرض
+Quorum قبل از هر عملیات	pve_preflight قبل از هر role دیگر اجرا می‌شود
+ابداً بدون تأیید صریح VM حذف نمی‌شود	pve_confirm_destroy: false + vars_prompt با yes-destroy
+VMهای محافظت‌شده در لیست	pve_protected_vmids و assert
+بکاپ قبل از حذف	pve_backup_before_destroy: true
+ایدِمپوتنت	همه taskها state: present، بدون تغییر مکرر
+wait برای تسک‌ها	until: stopped با retries
+graceful shutdown	qm shutdown قبل از stop (پیش‌فرض module)
+batch size محدود	serial: {{ pve_max_batch_size }}
+dry-run همیشه در دسترس	make check = --check --diff
+maintenance با تأیید و یکی‌یکی	serial: 1 + pause
+کاهش احتمال قفل شدن کلاستر	هیچ pvecm expected خودکار انجام نمی‌شود
+حذف با force: false	pve_vm_force: false
+۱۵) نمونه اجرای روزمره
+bash
+
+# ۱) راه‌اندازی اولیه
+make deps
+ansible-vault create inventories/production/group_vars/all/vault.yml
+
+# ۲) ساخت API Token در پنل PVE:
+#    Datacenter → Permissions → API Tokens → Add
+#    User: automation@pve  Name: ansible
+#    Privilege Separation: OFF  (یا ON + ACL لازم)
+#    Secret را در vault.yml قرار دهید
+
+# ۳) ACL دادن به توکن
+pveum acl modify / --users automation@pve --roles PVEAdmin
+
+# ۴) اجرا
+make check        # فقط چک
+make site         # preflight + healthcheck
+make provision    # ساخت VMها از vms.yml
+make backup       # بکاپ همه
+make snapshot     # اسنپ‌شات از prod
+make maintenance  # drain + update یکی‌یکی
+
+# ۵) حذف یک VM (امن)
+# ابتدا در vms.yml: state: absent
+make destroy      # پرامپت تأیید می‌دهد
+
+۱۶) اضافه‌های اختیاری برای production
+
+اگر پروژهٔ بزرگ‌تر شد، این‌ها را کم‌کم اضافه کنید:
+
+    ansible-lint + pre-commit برای جلوگیری از merge کد مشکل‌دار
+
+    pve_network role برای مدیریت vmbr/bond با ifreload -a (نه restart networking)
+
+    pve_storage role برای افزودن NFS/iSCSI/CephFS به‌صورت idempotent
+
+    rotate_tokens.yml برای چرخش ۹۰ روزهٔ توکن‌ها با اطلاع‌رسانی
+
+    GitLab CI / GitHub Actions برای اجرای make check روی PR
+
+    filter_plugins/pve_filters.py برای تبدیل ساختار vms.yml به payloadهایی که به proxmox_kvm می‌خورند
+
+    serial پویا بر اساس pve_nodes_online | length - 1 برای maintenance خوشه‌ای
+
+اگر خواستید، می‌توانم نسخهٔ کامل role pve_network (با مدیریت bond و bridge و بدون قطعی) یا pipeline CI آماده را هم بنویسم.

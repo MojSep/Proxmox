@@ -1,0 +1,540 @@
+﻿خطاهای رایج Proxmox VE در محیط عملیاتی و راهکارها
+
+این سند بر اساس دسته‌بندی مشکلاتی که در محیط‌های واقعی بیشترین بروز را دارند تنظیم شده. برای هر مورد: نشانه‌ها → علت ریشه‌ای → راهکار.
+۱) مشکلات کلاستر و Quorum
+۱-۱. از دست رفتن Quorum و قفل شدن کلاستر
+
+نشانه: /etc/pve فقط read-only می‌شه، خطای quorum lost، نمی‌تونید VM بسازید یا کانفیگ عوض کنید، پنل قرمز می‌شه.
+
+علت: بیش از نیمی از نودهای دارای رأی (voting nodes) آفلاین شدن.
+
+راهکار فوری:
+bash
+
+# بررسی وضعیت
+pvecm status
+corosync-quorumtool -s
+
+# اگر عمداً نودها کم شدن و می‌خواید کلاستر رو موقتاً زنده کنید:
+pvecm expected 1                # فقط در شرایط اضطراری!
+
+راهکار پایدار:
+
+    نودها رو به تعداد فرد نگه دارید (۳، ۵، ۷).
+
+    برای کلاستر ۲ نوده، یک QDevice اضافه کنید:
+
+bash
+
+apt install corosync-qnetd corosync-qdevice
+pvecm qdevice setup <qnetd-ip>
+
+    مطمئن بشید شبکه Corosync (معمولاً vmbr0 یا یک لینک اختصاصی) پایدار و کم‌تأخیره.
+
+۱-۲. خطای cluster not ready - no quorum? (500)
+
+علت: API درخواست نوشتن رو رد می‌کنه چون quorum نداره.
+
+راهکار:
+
+    ابتدا با pvecm status علت رو پیدا کنید.
+
+    اگر نودی خرابه، pvecm delnode <node> (بعد از خاموش کردنش).
+
+    اگر شبکه مشکل داره، systemctl restart corosync pve-cluster روی همه نودها.
+
+۱-۳. pvecm add گیر می‌کنه
+
+علت: معمولاً SSH بین نودها یا زمان سیستم.
+
+راهکار:
+bash
+
+# همزمانی زمان (بسیار مهم)
+timedatectl set-ntp true
+chronyc tracking
+
+# دسترسی SSH
+ssh root@<other-node> hostname
+
+# ری‌استارت سرویس‌ها
+systemctl restart pve-cluster corosync
+
+۲) مشکلات ذخیره‌سازی
+۲-۱. Storage در وضعیت unknown یا inactive
+
+علت: اتصال NFS/iSCSI/Ceph قطع شده، یا mount از بین رفته.
+
+راهکار:
+bash
+
+# بررسی
+pvesm status
+systemctl status nfs-client.target
+
+# برای NFS
+mount -a
+showmount -e <nfs-server>
+
+# برای iSCSI
+iscsiadm -m session
+systemctl restart iscsid open-iscsi
+
+# برای Ceph
+ceph -s
+systemctl restart ceph.target
+
+۲-۲. خطای no space left on device روی /var/lib/vz یا root
+
+علت: پر شدن دیسک سیستم، لاگ‌ها، یا بکاپ‌های قدیمی.
+
+راهکار:
+bash
+
+# پیدا کردن مصرف‌کننده‌ها
+du -sh /var/lib/vz/* /var/log/* 2>/dev/null | sort -h
+journalctl --vacuum-size=500M
+pveperf /var/lib/vz
+
+# پاک‌سازی امن
+rm /var/lib/vz/dump/vzdump-*.tar*   # فقط بعد از بررسی
+
+پیشگیری: بکاپ‌ها رو به storage جدا ببرید، prune رو تنظیم کنید، rotation لاگ‌ها رو چک کنید.
+۲-۳. storage 'xxx' is not online بعد از ریبوت
+
+علت: ترتیب بالا اومدن سرویس‌ها، خصوصاً با NFS یا Ceph.
+
+راهکار:
+
+    در /etc/pve/storage.cfg گزینه disable رو چک کنید.
+
+    systemctl status pvestatd — گاهی ری‌استارتش کافیه.
+
+    اگر NFS روی نود مقصد خودش سرویس می‌ده، تاخیر در بوت ممکنه باعث خطا بشه؛ dependency سرویس‌ها رو در systemd تنظیم کنید.
+
+۲-۴. خطای Ceph: HEALTH_WARN یا HEALTH_ERR
+
+مشکلات رایج:
+warning	علت	راهکار
+clock skew	اختلاف ساعت بین OSDها	chronyc tracking, NTP را فوری درست کنید
+nearfull osd	پرشدن OSD	ceph osd df, ceph osd reweight، اضافه کردن OSD
+pgs inconsistent	دیتای ناسازگار	ceph pg repair <pgid>
+slow ops	دیسک کند یا شبکه	ceph osd perf, iostat, dmesg
+MONs out of quorum	مشکل شبکه MON	بررسی شبکه، ری‌استارت mon
+۲-۵. خطای LVM thin pool پر شده
+
+نشانه: VMها freeze می‌شن یا کانفیگ نمی‌شن.
+
+راهکار:
+bash
+
+lvs
+# اگر Data% نزدیک 100:
+# 1) پاک‌سازی snapshot ها
+lvremove /dev/pve/vm-XXX-disk-1
+
+# 2) بزرگ کردن thin pool
+lvextend -L +50G /dev/pve/data
+
+پیشگیری: lvmthin را زیر ۸۰٪ نگه دارید، snapshot های قدیمی رو پاک کنید.
+۳) مشکلات شبکه
+۳-۱. VM بعد از reboot شبکه نداره
+
+علت: bridge یا آداپتور فیزیکی از دست رفته، یا vmbr0 روی اینترفیس اشتباه.
+
+راهکار:
+bash
+
+ip a
+cat /etc/network/interfaces
+bridge link
+# در پنل: Node → System → Network → Apply Configuration
+
+۳-۲. از دست دادن دسترسی به پنل بعد از تغییر شبکه
+
+نشانه: تغییر /etc/network/interfaces و قطع SSH.
+
+راهکار:
+
+    از کنسول IPMI/KVM یا مانیتور فیزیکی وارد شوید.
+
+    بهترین روش: قبل از تغییر، یک cronjob امنیتی بذارید که بعد از ۵ دقیقه خودکار network را ری‌استارت کنه:
+
+bash
+
+# command line safe mode
+ifreload -a
+
+    همیشه از ifupdown2 استفاده کنید (apt install ifupdown2) چون تغییرات رو بدون قطعی اعمال می‌کنه.
+
+۳-۳. خطای bridge 'vmbr0' does not exist
+
+علت: سرویس network کامل بالا نیومده یا کانفیگ اشتباه.
+
+راهکار:
+bash
+
+systemctl restart networking
+ifup vmbr0
+# بررسی syntax
+ifquery --check /etc/network/interfaces
+
+۳-۴. MTU mismatch در Ceph یا Migration
+
+نشانه: Ceph کند، migration گیر می‌کنه، pvecm ناپایدار.
+
+راهکار: مطمئن بشید همه سوییچ‌ها و اینترفیس‌ها MTU یکسان دارن (معمولاً ۹۰۰۰ برای storage).
+bash
+
+ip link show | grep mtu
+ping -M do -s 8972 <other-node>
+
+۴) مشکلات VM و Container
+۴-۱. VM استارت نمی‌شه: KVM virtualisation configured, but not available
+
+علت: VT-x/AMD-V در BIOS خاموشه یا ماژول لود نشده.
+
+راهکار:
+bash
+
+egrep -c '(vmx|svm)' /proc/cpuinfo   # باید > 0 باشه
+modprobe kvm_intel   # یا kvm_amd
+lsmod | grep kvm
+# در BIOS: Intel VT-x / AMD-V را فعال کنید
+
+۴-۲. VM گیر می‌کنه روی starting و stop نمی‌شه
+
+علت: QEMU process zombie یا قفل در storage.
+
+راهکار:
+bash
+
+ps aux | grep qemu
+qm status <vmid>
+qm stop <vmid> --skiplock
+qm unlock <vmid>    # اگر lock مانده
+# در آخرین راه:
+kill -9 <qemu-pid>
+
+۴-۳. خطای VM is locked (backup|snapshot|migrate)
+
+علت: یک تسک قبلی crash کرده و lock آزاد نشده.
+
+راهکار:
+bash
+
+qm unlock <vmid>
+# بررسی تسک‌های معلق
+pvesh get /nodes/<node>/tasks --limit 20 --output-format yaml
+
+۴-۴. Container استارت نمی‌شه: no such device یا lxc-start failed
+
+راهکار:
+bash
+
+pct config <ctid>
+pct start <ctid> --debug
+journalctl -xe | tail -50
+
+# مشکل شایع: cgroup v2 یا لایه‌های overlay
+# بررسی /etc/pve/lxc/<ctid>.conf برای features
+
+۴-۵. VM خیلی کند شده
+
+علت‌های رایج:
+
+    balloon memory فعال و مهمان کمبود RAM داره
+
+    دیسک thin pool کند
+
+    CPU steal بالا
+
+راهکار:
+bash
+
+# پنل: VM → Hardware → Memory: بررسی balloon
+# غیرفعال کردن balloon:
+qm set <vmid> -balloon 0
+
+# بررسی steal در VM:
+# داخل VM: top → %st
+# در نود: pveperf
+
+۴-۶. خطای Cannot allocate memory هنگام ساخت VM
+
+علت: KSM یا حافظه کافی نبودن.
+
+راهکار:
+bash
+
+free -h
+# KSM رو بررسی کنید
+cat /sys/kernel/mm/ksm/run
+# در صورت نیاز:
+echo 0 > /sys/kernel/mm/ksm/run
+
+۵) مشکلات بکاپ و Restore
+۵-۱. بکاپ با خطای vzdump backup status: job timed out شکست می‌خوره
+
+علت: VM بزرگ، storage کند، یا stop mode گیر کرده.
+
+راهکار:
+
+    از mode=snapshot استفاده کنید (نیاز به storage سازگار).
+
+    ionice و bwlimit رو تنظیم کنید:
+
+bash
+
+vzdump <vmid> --mode snapshot --bwlimit 50000 --ionice 7
+
+    بررسی زمان: /etc/pve/jobs.cfg برای job timeout.
+
+۵-۲. Restore شکست می‌خوره: storage does not support content type 'backup'
+
+علت: storage مقصد برای backup معتبر نیست.
+
+راهکار: در پنل → Datacenter → Storage → ویرایش → Content: تیک Backup رو بزنید.
+۵-۳. Restore با خطای CT/VM already exists
+
+راهکار: یک vmid جدید بدهید:
+bash
+
+qmrestore /path/backup.tar.zst <new-vmid> --storage local-lvm
+pct restore <new-ctid> /path/backup.tar.zst
+
+۵-۴. بکاپ‌ها فضای storage رو پر می‌کنن
+
+راهکار: prune-backups رو در job تنظیم کنید:
+text
+
+keep-daily=7,keep-weekly=4,keep-monthly=6
+
+و در صورت نیاز clean:
+bash
+
+pvesh set /nodes/<node>/storage/<store>/content/<volid> --delete
+
+۶) مشکلات احراز هویت و API
+۶-۱. authentication failure روی پنل با وجود پسورد درست
+
+علت‌ها:
+
+    2FA فعال و اسکریپت با پسورد ساده لاگین می‌کنه.
+
+    Realm اشتباه (root@pam vs root@pve).
+
+    حساب lock شده بعد از تلاش‌های ناموفق.
+
+راهکار:
+
+    در پنل → Datacenter → Permissions → Users: بررسی lock.
+
+    pam_tally2 -u root یا faillock --user root رو ریست کنید.
+
+    برای اسکریپت، API Token بسازید (نه پسورد).
+
+۶-۲. API Token کار نمی‌کنه: 401 permission denied
+
+علت: privilege separation فعاله و ACL داده نشده.
+
+راهکار:
+bash
+
+# دسترسی دادن به توکن (و user مربوطه)
+pveum acl modify /vms --users automation@pve --roles PVEVMAdmin
+pveum acl modify /storage --users automation@pve --roles PVEDatastoreUser
+# در پنل: Datacenter → Permissions → API Token → دیدن "Privilege Separation"
+
+۶-۳. CSRF token verification failed
+
+علت: استفاده از Cookie auth بدون ارسال هدر CSRF.
+
+راهکار: با Ticket، هدر CSRFPreventionToken الزامیه؛ با API Token لازم نیست.
+۷) مشکلات Migration و HA
+۷-۱. Live Migration گیر می‌کنه یا شکست می‌خوره
+
+علت‌های رایج:
+
+    شبکه migration کند یا MTU ناهماهنگ
+
+    storage مشترک نیست و دیسک بزرگه
+
+    VM دارای PCI passthrough یا device خاص
+
+راهکار:
+bash
+
+# تنظیم شبکه migration اختصاصی
+# /etc/pve/datacenter.cfg:
+migration: type=secure,network=10.0.0.0/24
+
+# افزایش timeout
+qm migrate <vmid> <target> --online --with-local-disks --bwlimit 100000
+
+# بررسی logs
+cat /var/log/pve/tasks/active
+
+۷-۲. HA شروع نمی‌شه یا VM جابه‌جا نمی‌شه
+
+علت: pve-ha-lrm یا pve-ha-crm مشکل دارن یا node در ha/maintenance.
+
+راهکار:
+bash
+
+systemctl status pve-ha-lrm pve-ha-crm
+ha-manager status
+ha-manager config
+pvecm status    # quorum لازمه
+
+۷-۳. Migration با fence یا split-brain
+
+علت: نود قبلی هنوز VM رو داره.
+
+راهکار:
+
+    ha-manager set <sid> --state disabled
+
+    مانع از migration مجدد بشید تا قفل آزاد بشه.
+
+۸) مشکلات به‌روزرسانی و بسته‌ها
+۸-۱. apt update از repo اشتباه
+
+علت: استفاده از repo enterprise بدون subscription.
+
+راهکار:
+bash
+
+# بررسی
+cat /etc/apt/sources.list /etc/apt/sources.list.d/*
+# تغییر به no-subscription یا استفاده از کلید enterprise معتبر
+
+در PVE 8:
+bash
+
+# /etc/apt/sources.list.d/pve-enterprise.list
+deb https://enterprise.proxmox.com/debian/pve bookworm pve-enterprise
+# یا no-subscription:
+deb http://download.proxmox.com/debian/pve bookworm pve-no-subscription
+
+هشدار: استفاده از repo enterprise بدون subscription باعث خطای 401 Unauthorized می‌شه.
+۸-۲. ارتقای کرنل و از دست رفتن شبکه/درایو
+
+علت: درایور یا فریمور جدید، یا initramfs ناقص.
+
+راهکار:
+
+    ابتدا روی یک نود آزمایش کنید.
+
+    proxmox-boot-tool status و update-initramfs -u -k all بعد از آپدیت.
+
+    برای بازگشت، کرنل قبلی از منوی GRUB موجود است.
+
+۸-۳. pve-manager ارتقا نمی‌گیره به‌خاطر پکیج‌های held
+
+راهکار:
+bash
+
+apt-mark showhold
+apt-mark unhold <pkg>
+apt --fix-broken install
+apt dist-upgrade
+
+۹) مشکلات عملکردی عمومی
+۹-۱. پنل کند می‌شه یا timeout می‌ده
+
+علت: pvestatd گیر کرده، storage کند، یا load بالا روی نود.
+
+راهکار:
+bash
+
+systemctl status pvestatd
+systemctl restart pvestatd
+top, iotop, pveperf
+# بررسی storage: pvesm status
+
+۹-۲. pvestatd مدام restart می‌شه
+
+علت: storage غیرقابل دسترس باعث crash loop می‌شه.
+
+راهکار:
+
+    storage معیوب رو در /etc/pve/storage.cfg با disable 1 علامت‌گذاری کنید.
+
+    journalctl -u pvestatd -f رو نگاه کنید.
+
+۹-۳. CPU steal بالا روی مهمان‌ها
+
+علت: oversubscription یا تنظیم نامناسب cpulimit.
+
+راهکار:
+
+    cpulimit رو برای VMهای حساس تنظیم کنید (qm set <vmid> --cpulimit 4).
+
+    تعداد vCPU کل را زیر ۲ برابر هسته‌های فیزیکی نگه دارید.
+
+۱۰) مشکلات رایج Ceph اختصاصی
+مشکل	تشخیص	راه‌حل
+OSD down	ceph osd tree	systemctl restart ceph-osd@<id>
+OSD flapping	dmesg, journalctl -u ceph-osd@<id>	دیسک/کابل را چک کنید
+PG stuck inactive	ceph pg dump_stuck	ceph osd pool set <pool> pg_num <new>
+Slow requests	ceph osd perf, ceph health detail	دیسک را بررسی کنید
+MON down	ceph mon stat	network، ری‌استارت mon
+Auth خطا	ceph auth list	keyring را بازسازی کنید
+۱۱) چک‌لیست پیشگیری (Production Hardening)
+
+    NTP روی همه نودها فعال و همگام — ریشهٔ خیلی از مشکلات Corosync/Ceph.
+
+    کلاستر با حداقل ۳ نود یا QDevice.
+
+    شبکه Corosync جدا از شبکه مدیریت و VM traffic.
+
+    Storage مشترک برای HA (Ceph/NFS/iSCSI).
+
+    Monitoring: proxmox-mail-forward, Prometheus + pve-exporter, یا Zabbix.
+
+    بکاپ‌ها روی storage جدا، با prune و تست دوره‌ای Restore.
+
+    API Token با کمترین دسترسی برای اتوماسیون.
+
+    Subscription یا repo معتبر و به‌روزرسانی ماهانه.
+
+    HA test قبل از اتکا در محیط واقعی.
+
+    Snapshot قبل از تغییرات پرخطر (تغییر شبکه، آپدیت کرنل).
+
+۱۲) ابزارهای تشخیصی که همیشه باید در دسترس داشته باشید
+bash
+
+# سلامت کلی
+pvecm status
+pvesm status
+ceph -s (اگر Ceph دارید)
+ha-manager status
+pveversion -v
+
+# لاگ‌ها
+journalctl -u pve-cluster -u corosync --since "1 hour ago"
+journalctl -u pvestatd -u pvedaemon -u pveproxy
+tail -f /var/log/pve/tasks/active
+
+# منابع
+pveperf
+top, iotop, iftop
+lvs, vgs, df -h
+
+جمع‌بندی
+
+حدود ۸۰٪ خطاهای محیط عملیاتی Proxmox از این پنج ریشه می‌آیند:
+
+    ناهماهنگی زمان (NTP) → Corosync، Ceph، Kerberos، و لاگ‌ها همه می‌شکنن.
+
+    مشکلات شبکه/MTU → migration، Ceph، quorum.
+
+    کمبود فضا → thin pool، /var/lib/vz، backup storage.
+
+    storage غیرقابل دسترس → pvestatd crash، پنل کند، VM freeze.
+
+    lock های جامانده → عملیات قبلی crash کرده.
+
+اگر علاقه‌مندید، می‌تونم یک اسکریپت پایش و خود-ترمیمی بنویسم که این موارد رو دوره‌ای چک کنه (quorum، فضای thin pool، وضعیت storage، lock های قدیمی) و در صورت نیاز هشدار بده یا اقدام امن انجام بده.

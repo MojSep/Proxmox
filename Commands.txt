@@ -1,0 +1,455 @@
+﻿درخت کامل دستورات Proxmox VE
+
+درخت زیر بر اساس ابزارهای اصلی (CLI) مرتب شده. هر دستور با نقش فنی، زیردستورهای کلیدی و مثال آمده.
+text
+
+Proxmox VE — درخت دستورات
+│
+├── 📦 pvecm — مدیریت کلاستر (Corosync/PMXCfs)
+│   ├── pvecm status
+│   │   نقش: نمایش quorum، تعداد رأی‌ها، وضعیت هر نود
+│   │   مثال: pvecm status
+│   │
+│   ├── pvecm nodes
+│   │   نقش: لیست نودهای کلاستر با وضعیت online/offline
+│   │   مثال: pvecm nodes
+│   │
+│   ├── pvecm create <name>
+│   │   نقش: ساخت کلاستر جدید (تنها روی نود اول)
+│   │   مثال: pvecm create prod-cluster
+│   │
+│   ├── pvecm add <node-ip>
+│   │   نقش: اضافه کردن نود به کلاستر موجود
+│   │   گزینه‌ها: --force (اگر نود state دارد)
+│   │   مثال: pvecm add 10.0.0.11 --use_ssh 1
+│   │
+│   ├── pvecm delnode <node>
+│   │   نقش: حذف نود از کلاستر (نود باید خاموش باشد)
+│   │   مثال: pvecm delnode pve3
+│   │
+│   ├── pvecm expected <N>
+│   │   نقش: تنظیم دستی رأی موردنیاز (اضطراری، موقت)
+│   │   مثال: pvecm expected 1   # آخرین راه‌حل!
+│   │
+│   ├── pvecm qdevice setup <ip>
+│   │   نقش: اتصال QDevice برای کلاستر ۲ نوده
+│   │   مثال: pvecm qdevice setup 10.0.0.100
+│   │
+│   ├── pvecm updatecerts
+│   │   نقش: بازسازی گواهی‌های SSH/SSL کلاستر
+│   │   مثال: pvecm updatecerts --force
+│   │
+│   └── pvecm keygen
+│       نقش: ساخت کلید SSH جدید کلاستر
+│       مثال: pvecm keygen
+│
+├── 💾 pvesm — مدیریت Storage
+│   ├── pvesm status
+│   │   نقش: لیست همه storage ها با وضعیت active/inactive
+│   │   مثال: pvesm status
+│   │
+│   ├── pvesm list <storage>
+│   │   نقش: لیست محتویات یک storage
+│   │   گزینه‌ها: --content backup|images|iso|rootdir
+│   │   مثال: pvesm list local-lvm --content images
+│   │
+│   ├── pvesm alloc <storage> <vmid> <name> <size>
+│   │   نقش: رزرو حجم دیسک جدید برای VM
+│   │   مثال: pvesm alloc local-lvm 100 vm-100-disk-1 32G
+│   │
+│   ├── pvesm free <volume>
+│   │   نقش: آزادسازی یک حجم
+│   │   مثال: pvesm free local-lvm:vm-100-disk-1
+│   │
+│   ├── pvesm add <type> <name>
+│   │   نقش: افزودن storage جدید (dir, nfs, lvmthin, cephfs, iscsi...)
+│   │   مثال: pvesm add nfs backup-nfs --server 10.0.0.5 \
+│   │         --export /exports/backup --content backup
+│   │
+│   ├── pvesm set <name>
+│   │   نقش: تغییر تنظیمات storage
+│   │   مثال: pvesm set backup-nfs --content backup,iso
+│   │
+│   ├── pvesm remove <name>
+│   │   نقش: حذف storage از کانفیگ (داده حذف نمی‌شود)
+│   │   مثال: pvesm remove backup-nfs
+│   │
+│   └── pvesm export / pvesm import
+│       نقش: انتقال مستقیم volume بین storage ها
+│       مثال: pvesm export local-lvm:vm-100-disk-0 \
+│             pve --output /tmp/vm100.raw --format raw
+│
+├── 🖥️ qm — مدیریت VM (QEMU/KVM)
+│   │
+│   ├── چرخه عمر
+│   │   ├── qm list — لیست همه VMها
+│   │   │   مثال: qm list
+│   │   ├── qm status <vmid> — وضعیت
+│   │   │   مثال: qm status 100
+│   │   ├── qm start <vmid> — روشن کردن
+│   │   │   گزینه: --timeout، --skiplock
+│   │   ├── qm shutdown <vmid> — خاموشی نرم (ACPI)
+│   │   │   گزینه: --timeout 60 --forceStop 1
+│   │   ├── qm stop <vmid> — خاموشی سخت (kill)
+│   │   ├── qm reboot <vmid> — ری‌استارت
+│   │   ├── qm reset <vmid> — ریست سخت (مثل دکمه)
+│   │   └── qm unlock <vmid> — حذف lock ناشی از تسک شکست‌خورده
+│   │
+│   ├── ساخت و حذف
+│   │   ├── qm create <vmid>
+│   │   │   مثال: qm create 101 --name web01 --memory 4096 \
+│   │   │         --cores 2 --net0 virtio,bridge=vmbr0 \
+│   │   │         --scsi0 local-lvm:32 --ostype l26
+│   │   ├── qm destroy <vmid> — حذف با دیسک‌ها
+│   │   │   گزینه: --purge 1 --destroy-unreferenced-disks 1
+│   │   ├── qm clone <vmid> <newid> — کپی از VM/template
+│   │   │   گزینه: --full 1 --name x --target node2
+│   │   ├── qm template <vmid> — تبدیل به template
+│   │   └── qm migrate <vmid> <target>
+│   │       گزینه: --online 1 --with-local-disks 1 --bwlimit
+│   │
+│   ├── تنظیمات
+│   │   ├── qm config <vmid> — نمایش کانفیگ کامل
+│   │   ├── qm set <vmid> <key=value>
+│   │   │   مثال: qm set 100 --memory 8192 --cores 4
+│   │   ├── qm pending <vmid> — تغییرات در انتظار اعمال
+│   │   └── qm cloudinit update <vmid> — بازسازی cloud-init
+│   │
+│   ├── دیسک
+│   │   ├── qm importdisk <vmid> <file> <storage>
+│   │   │   مثال: qm importdisk 100 /tmp/disk.qcow2 local-lvm
+│   │   ├── qm resize <vmid> <disk> <size>
+│   │   │   مثال: qm resize 100 scsi0 +10G
+│   │   ├── qm move-disk <vmid> <disk> <target>
+│   │   │   گزینه: --delete 1
+│   │   ├── qm move-disk --disk scsi0 — گزینه بالا
+│   │   └── qm disk rescan — شناسایی دیسک‌های جدید روی storage
+│   │
+│   ├── اسنپ‌شات
+│   │   ├── qm snapshot <vmid> <snapname>
+│   │   │   گزینه: --description، --vmstate 1 (با RAM)
+│   │   ├── qm listsnapshot <vmid>
+│   │   ├── qm rollback <vmid> <snapname>
+│   │   ├── qm delsnapshot <vmid> <snapname>
+│   │   │   گزینه: --force 1
+│   │   └── qm snapshot-cmd — دستورات داخلی driverها
+│   │
+│   ├── مهمان
+│   │   ├── qm agent <vmid> <command>
+│   │   │   مثال: qm agent 100 ping
+│   │   │         qm agent 100 get-osinfo
+│   │   │         qm agent 100 network-get-interfaces
+│   │   │         qm agent 100 fsfreeze-freeze
+│   │   ├── qm guest cmd <vmid> <cmd>
+│   │   │   مثال: qm guest cmd 100 get-time
+│   │   ├── qm sendkey <vmid> <key>
+│   │   │   مثال: qm sendkey 100 ctrl-alt-delete
+│   │   ├── qm monitor <vmid> — کنسول QEMU monitor
+│   │   ├── qm terminal <vmid> — ترمینال سریال مهمان
+│   │   └── qm guest exec <vmid> -- <cmd> — اجرای دستور در مهمان
+│   │
+│   ├── import/export
+│   │   ├── qm importovf <vmid> <file.ovf> <storage>
+│   │   │   مثال: qm importovf 105 /mnt/vm.ovf local-lvm
+│   │   └── qm mtunnel — کانال انتقال برای migration
+│   │
+│   └── سایر
+│       ├── qm showcmd <vmid> — نمایش دستور QEMU واقعی (debug)
+│       ├── qm cloudinit dump <vmid> <type> — نمایش cloud-init
+│       ├── qm cloudinit update <vmid>
+│       └── qm wait <vmid> — بلوکه شدن تا خاموشی
+│
+├── 📦 pct — مدیریت LXC Containers
+│   ├── pct list
+│   │   مثال: pct list
+│   ├── pct status <ctid>
+│   ├── pct start <ctid> [--debug 1]
+│   ├── pct stop <ctid>
+│   ├── pct shutdown <ctid> [--timeout 60]
+│   ├── pct reboot <ctid>
+│   ├── pct suspend <ctid>  /  pct resume <ctid>
+│   ├── pct create <ctid> <template>
+│   │   مثال: pct create 200 local:vztmpl/ubuntu-22.04.tar.zst \
+│   │         --hostname ct-web --memory 1024 \
+│   │         --rootfs local-lvm:8 --net0 name=eth0,bridge=vmbr0,ip=dhcp
+│   ├── pct destroy <ctid> [--purge 1]
+│   ├── pct config <ctid>
+│   ├── pct set <ctid> <key=value>
+│   │   مثال: pct set 200 --memory 2048 --cores 2
+│   ├── pct exec <ctid> <cmd>
+│   │   مثال: pct exec 200 -- apt update
+│   │         pct exec 200 -- bash   # shell داخل CT
+│   ├── pct enter <ctid> — شل تعاملی بدون SSH
+│   ├── pct push <ctid> <src> <dst> — کپی فایل به CT
+│   │   گزینه: --perms 0644 --user root
+│   ├── pct pull <ctid> <src> <dst> — کپی فایل از CT
+│   ├── pct snapshot <ctid> <snapname>
+│   ├── pct listsnapshot <ctid>
+│   ├── pct rollback <ctid> <snapname>
+│   ├── pct delsnapshot <ctid> <snapname>
+│   ├── pct clone <ctid> <newid> [--full 1]
+│   ├── pct migrate <ctid> <target> [--restart 1]
+│   ├── pct move-volume <ctid> <volid> <target>
+│   ├── pct resize <ctid> <disk> <size>
+│   │   مثال: pct resize 200 rootfs +4G
+│   └── pct fstrim <ctid> — TRIM برای thin storage
+│
+├── 🔐 pveum — کاربران، گروه‌ها، نقش‌ها
+│   ├── pveum user list
+│   ├── pveum user add <id>
+│   │   مثال: pveum user add automation@pve --comment "CI bot"
+│   ├── pveum user modify <id> [--enable 0]
+│   ├── pveum user delete <id>
+│   ├── pveum passwd <id> — تغییر پسورد
+│   ├── pveum group add <name> [--comment "..."]
+│   ├── pveum group add-user <group> <user>
+│   ├── pveum role list
+│   ├── pveum role add <role> --privs "..."
+│   │   مثال: pveum role add VMBot --privs "VM.Allocate,VM.PowerMgmt,VM.Config.Disk"
+│   ├── pveum acl list / acl modify <path>
+│   │   مثال: pveum acl modify /vms/100 --users automation@pve --roles VMBot
+│   ├── pveum token list <user>
+│   │   مثال: pveum token list automation@pve
+│   ├── pveum token add <user> <name>
+│   │   گزینه: --privsep 0 (بدون جداسازی)
+│   │   مثال: pveum token add automation@pve ci --privsep 0
+│   ├── pveum token remove <user> <name>
+│   ├── pveum realm list
+│   └── pveum realm add <realm> --type [pam|pve|ldap|ad|openid]
+│
+├── 💽 vzdump / qmrestore / pct restore — بکاپ و بازیابی
+│   ├── vzdump <vmid|--all>
+│   │   گزینه‌های مهم:
+│   │     --mode snapshot|suspend|stop
+│   │     --storage backup-store
+│   │     --compress zstd|gzip|lzo|0
+│   │     --mailnotification always|failure
+│   │     --prune-backups keep-daily=7,keep-weekly=4
+│   │     --bwlimit 50000   # KB/s
+│   │     --ionice 7
+│   │     --exclude <vmid,...>
+│   │   مثال: vzdump 100 101 --mode snapshot --storage backup-nfs \
+│   │         --compress zstd --prune-backups keep-daily=7
+│   │
+│   ├── qmrestore <file> <new-vmid>
+│   │   مثال: qmrestore /mnt/backup/vzdump-qemu-100.vma.zst 110
+│   │   گزینه: --storage local-lvm --unique 1 --force 1
+│   │
+│   ├── pct restore <new-ctid> <file>
+│   │   مثال: pct restore 210 /mnt/backup/vzdump-lxc-200.tar.zst \
+│   │         --storage local-lvm --rootfs 16
+│   │
+│   └── vzdump --stdout <vmid> | zstd -d | ...   # streaming restore
+│
+├── 🔄 ha-manager — High Availability
+│   ├── ha-manager status
+│   ├── ha-manager config
+│   ├── ha-manager add <vm:100|ct:200>
+│   │   گزینه: --state started|stopped|disabled
+│   │           --group <group>
+│   │           --max_restart 3 --max_relocate 3
+│   │   مثال: ha-manager add vm:100 --state started
+│   ├── ha-manager set <sid> [--state disabled]
+│   ├── ha-manager remove <sid>
+│   ├── ha-manager groupadd <name> --nodes "pve1:1,pve2:1"
+│   ├── ha-manager groupremove <name>
+│   └── ha-manager migrate <sid> <node>
+│
+├── 🌊 pveceph / ceph — مدیریت Ceph
+│   ├── pveceph init --network <subnet>
+│   │   مثال: pveceph init --network 10.10.10.0/24
+│   ├── pveceph mon create / destroy
+│   ├── pveceph mgr create / destroy
+│   ├── pveceph mds create / destroy
+│   ├── pveceph osd create <device>
+│   │   مثال: pveceph osd create /dev/sdb --db_dev /dev/nvme0n1
+│   ├── pveceph osd destroy <id> [--cleanup 1]
+│   ├── pveceph pool create <name> --size 3 --pg_num 128
+│   ├── pveceph pool destroy <name>
+│   ├── pveceph purge — حذف کامل Ceph از نود
+│   │
+│   └── ceph (خودِ Ceph CLI):
+│       ├── ceph -s                          — خلاصه سلامت
+│       ├── ceph health [detail]             — وضعیت
+│       ├── ceph osd tree                    — درخت OSD
+│       ├── ceph osd df                      — مصرف هر OSD
+│       ├── ceph osd perf                    — latency دیسک‌ها
+│       ├── ceph pg dump_stuck [inactive|unclean]
+│       ├── ceph df detail                   — ظرفیت pool ها
+│       ├── ceph osd pool set <pool> size 3
+│       ├── ceph osd pool set <pool> pg_num 256
+│       ├── ceph pg repair <pgid>
+│       ├── ceph osd reweight <id> <weight>
+│       └── ceph config dump
+│
+├── 🛡️ pve-firewall
+│   ├── pve-firewall status
+│   ├── pve-firewall start / stop
+│   ├── pve-firewall compile — خروجی iptables نهایی
+│   ├── pve-firewall simulate <src> <dst> <port> [proto]
+│   │   مثال: pve-firewall simulate 10.0.0.5 10.0.0.100 22 tcp
+│   └── pve-firewall localnet — نمایش شبکه‌های محلی
+│
+├── 🛰️ pvesh — API Shell (مستقیم روی REST API)
+│   ├── pvesh get <path> [--output-format yaml|json]
+│   │   مثال: pvesh get /nodes
+│   │         pvesh get /nodes/pve1/qemu --output-format json
+│   │         pvesh get /cluster/resources --type vm
+│   │         pvesh get /nodes/pve1/tasks --limit 20
+│   │         pvesh get /access/users
+│   ├── pvesh set <path> <key=value>
+│   │   مثال: pvesh set /nodes/pve1/qemu/100/config --memory 4096
+│   ├── pvesh create <path> <key=value>
+│   │   مثال: pvesh create /nodes/pve1/qemu/100/snapshot --snapname snap1
+│   ├── pvesh delete <path>
+│   │   مثال: pvesh delete /nodes/pve1/qemu/100/snapshot/snap1
+│   ├── pvesh ls <path> — لیست زیرمسیرها
+│   └── pvesh usage <path> — مستندات پارامترها
+│
+├── 📀 pveam — Appliance Templates (LXC)
+│   ├── pveam update — به‌روزرسانی لیست قالب‌ها
+│   ├── pveam available [--section system]
+│   ├── pveam download <storage> <template>
+│   │   مثال: pveam download local ubuntu-22.04-standard_22.04-1_amd64.tar.zst
+│   ├── pveam list <storage>
+│   └── pveam remove <storage>:<template>
+│
+├── 🔧 systemctl — سرویس‌های حیاتی
+│   ├── systemctl status pve-cluster corosync pvestatd pvedaemon pveproxy
+│   ├── systemctl restart pve-cluster
+│   │   (همیشه اول pve-cluster، بعد corosync)
+│   ├── systemctl restart corosync
+│   ├── systemctl restart pvestatd pvedaemon pveproxy
+│   ├── systemctl status pve-ha-lrm pve-ha-crm
+│   ├── systemctl restart networking
+│   ├── systemctl status pve-firewall
+│   └── journalctl -u pveproxy -u pvedaemon -f
+│
+├── 📊 تشخیص و پایش
+│   ├── pveversion [-v] — نسخه PVE و بسته‌ها
+│   │   مثال: pveversion -v
+│   ├── pveperf [path] — بنچمارک CPU/دیسک/IOPS
+│   │   مثال: pveperf /var/lib/vz
+│   ├── pvereport — گزارش کامل سیستم (برای پشتیبانی)
+│   │   مثال: pvereport > /tmp/report.txt
+│   ├── pvesubscription get — وضعیت اشتراک
+│   ├── pvesubscription set <key>
+│   ├── pvebanner — نمایش بنر ورود
+│   ├── df -h / var / pvesm status / lvs / vgs / zpool status
+│   ├── free -h ; cat /proc/loadavg ; nproc
+│   ├── iftop / iotop / htop / atop — مانیتور زنده
+│   └── smartctl -a /dev/sdX — سلامت دیسک
+│
+├── 📦 مدیریت بسته
+│   ├── apt update && apt dist-upgrade
+│   ├── pveupdate  — به‌روزرسانی لیست بسته‌ها (wrapper)
+│   ├── pveupgrade — ارتقای تعاملی همه بسته‌ها
+│   ├── apt list --upgradable
+│   ├── apt-mark hold <pkg> / unhold <pkg>
+│   ├── proxmox-boot-tool status / refresh / kernel-list
+│   └── update-initramfs -u -k all
+│
+├── 🌐 شبکه (ifupdown2)
+│   ├── ifreload -a — اعمال تغییرات /etc/network/interfaces بدون قطعی
+│   ├── ifup vmbr0 / ifdown vmbr0
+│   ├── ifquery --check --interfaces=/etc/network/interfaces
+│   ├── bridge link — لیست پورت‌های bridge
+│   ├── ip -br a / ip route / ip neigh
+│   └── ethtool <iface> — سرعت، duplex، offload
+│
+├── 💿 qemu-img — ابزار دیسک VM (خارج از PVE)
+│   ├── qemu-img info disk.qcow2
+│   ├── qemu-img convert -f qcow2 -O raw disk.qcow2 disk.raw
+│   ├── qemu-img convert -O vmdk -o subformat=streamOptimized ...
+│   ├── qemu-img resize disk.qcow2 +10G
+│   └── qemu-img check disk.qcow2
+│
+├── 🔍 ابزارهای LVM / ZFS (زیرساخت)
+│   ├── LVM:
+│   │   ├── pvs / vgs / lvs
+│   │   ├── lvs -o lv_name,data_percent,lv_size
+│   │   ├── lvextend -L +50G /dev/pve/data
+│   │   ├── lvremove /dev/pve/vm-100-disk-1
+│   │   └── vgcfgbackup /etc/lvm/backup/
+│   └── ZFS:
+│       ├── zpool status / zpool list
+│       ├── zfs list -o space
+│       ├── zfs create / zfs destroy
+│       ├── zfs snapshot <ds>@<name>
+│       ├── zfs send / zfs receive
+│       └── zpool scrub <pool>
+│
+├── 🔗 Corosync / QDevice
+│   ├── corosync-cfgtool -s              — وضعیت ring
+│   ├── corosync-cfgtool -n              — Node IDs
+│   ├── corosync-cmapctl | grep -i ring  — پارامترهای ring
+│   ├── corosync-quorumtool -s           — quorum
+│   ├── corosync-quorumtool -l           — لیست رأی‌ها
+│   └── corosync-keygen                  — تولید کلید auth
+│
+├── 👤 احراز هویت (pam/ssh)
+│   ├── pveum user list
+│   ├── pveum acl list
+│   ├── pveum token list <user>
+│   ├── pveum role list
+│   ├── /etc/pve/priv/token.cfg          — فایل توکن‌ها (محرمانه)
+│   ├── cat /etc/pve/user.cfg
+│   └── faillock --user root --reset
+│
+├── 📁 فایل‌های مهم کانفیگ (برای ویرایش دستی)
+│   ├── /etc/pve/storage.cfg             — storageها
+│   ├── /etc/pve/datacenter.cfg          — تنظیمات مرکز
+│   ├── /etc/pve/nodes/<node>/qemu-server/*.conf   — کانفیگ VMها
+│   ├── /etc/pve/nodes/<node>/lxc/*.conf           — کانفیگ CTها
+│   ├── /etc/pve/firewall/cluster.fw               — فایروال
+│   ├── /etc/pve/ha/resources.cfg                  — منابع HA
+│   ├── /etc/pve/jobs.cfg                          — backup jobs
+│   ├── /etc/network/interfaces                    — شبکه
+│   ├── /etc/hosts                                 — باید IP نود باشه نه 127.0.0.1
+│   └── /var/log/pve/tasks/active                  — تسک‌های در حال اجرا
+│
+├── 🚪 کنسول و دسترسی
+│   ├── pveproxy — سرویس پنل (پورت 8006)
+│   ├── pvedaemon — سرویس API
+│   ├── pvestatd — جمع‌آوری آمار
+│   ├── spiceterm — ترمینال SPICE
+│   ├── termproxy — ترمینال پنل (بدون SSH)
+│   └── qm terminal <vmid> — ترمینال سریال VM
+│
+├── 🧹 تعمیر و نگهداری
+│   ├── pveam update                    — به‌روزرسانی قالب‌ها
+│   ├── pvecm updatecerts               — تازه‌سازی گواهی‌ها
+│   ├── systemd-tmpfiles --clean        — پاک‌سازی /tmp
+│   ├── journalctl --vacuum-size=500M   — کاهش حجم لاگ
+│   ├── pvesm prune-backups <storage>   — هرس دستی بکاپ‌ها
+│   ├── pvesm list <store> --content backup | sort
+│   └── find /var/lib/vz/dump -mtime +30 -delete
+│
+└── 📡 API یک‌خطی‌های مفید (curl)
+    ├── لاگین و گرفتن ticket:
+    │   curl -k -d "username=root@pam&password=X" \
+    │     https://NODE:8006/api2/json/access/ticket
+    ├── با Token:
+    │   curl -k -H "Authorization: PVEAPIToken=user@pve!name=secret" \
+    │     https://NODE:8006/api2/json/nodes
+    ├── ساخت VM:
+    │   curl -k -X POST -H "Authorization: PVEAPIToken=..." \
+    │     -d "vmid=105&memory=2048&cores=2" \
+    │     https://NODE:8006/api2/json/nodes/pve1/qemu
+    └── وضعیت تسک:
+        curl -k -H "Authorization: PVEAPIToken=..." \
+          https://NODE:8006/api2/json/nodes/pve1/tasks/<UPID>/status
+
+نکات مهم در استفاده
+دسته	نکته کلیدی
+qm / pct	همه تغییرات از طریق pvesh هم قابل انجام است (مسیر معادل)
+pvecm	در کلاستر، ابتدا status بزنید — اگر quorum نیست، هیچ post کار نمی‌کند
+pvesm	remove فقط از کانفیگ حذف می‌کند، داده پاک نمی‌شود
+vzdump	--mode snapshot نیازمند storage با پشتیبانی snapshot
+pveum	token با --privsep 0 نیاز به ACL دارد؛ --privsep 1 = دسترسی کامل
+pvesh	با pvesh usage <path> می‌توانید مستندات هر endpoint را ببینید
+pveperf	معیار خوب: IOPS > 1000، fsync > 500
+corosync-cfgtool	no faults = ring سالم؛ هر چیز دیگری هشدار
+backup	همیشه prune-backups تنظیم کنید تا فضای storage پر نشود
+
+اگر بخواهید، می‌توانم این درخت را به یک Cheat-Sheet تک‌صفحه‌ای PDF یا فایل YAML قابل استفاده در Ansible تبدیل کنم، یا برای هر دسته یک اسکریپت wrapper با default های امن بنویسم.

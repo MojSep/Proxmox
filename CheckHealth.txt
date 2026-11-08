@@ -1,0 +1,820 @@
+﻿چک‌هلث اختصاصی Proxmox با grep و اسکریپت
+فلسفهٔ طراحی
+
+رویکرد grep-based مزیت بزرگی داره: بدون وابستگی به API و با همان ابزارهایی که در SSH دارید کار می‌کنه. یعنی حتی وقتی API از کار افتاده (مثلاً pvedaemon خرابه)، می‌تونید وضعیت واقعی رو بررسی کنید.
+
+الگوی کاری:
+
+    دستور PVE رو اجرا کن
+
+    خروجی رو با grep/awk فیلتر کن
+
+    یک exit code استاندارد بده (Nagios-style)
+
+exit code	معنی
+0	OK
+1	WARNING
+2	CRITICAL
+3	UNKNOWN
+
+این استاندارد به شما اجازه می‌ده اسکریپت رو به هر سیستم مانیتورینگی وصل کنید (Zabbix, Nagios, Icinga, Uptime Kuma, cron+email، Telegram bot).
+۱) چک‌های تک‌خطی پرکاربرد (یکی یکی)
+
+اول ببینید هر کامپوننت با چه دستوری و چه پیامی قابل چک هست:
+Quorum
+bash
+
+# اگر "Quorate: Yes" دیدید سالم است
+pvecm status | grep -q "Quorate:.*Yes" && echo OK || echo CRITICAL
+
+# تعداد رأی مورد نیاز
+pvecm status | awk -F': *' '/Expected votes|Total votes/ {print $2}'
+
+Corosync ring
+bash
+
+# ring باید سالم باشه و خطای "FAULTY" نده
+corosync-cfgtool -s 2>&1 | grep -E "ring.*status" 
+# لینک سالم = "no faults" یا "OK"
+corosync-cfgtool -s 2>&1 | grep -qiE "FAULTY|LINK DOWN" && echo CRITICAL
+
+سرویس‌های حیاتی
+bash
+
+for s in pve-cluster corosync pvestatd pvedaemon pveproxy; do
+    systemctl is-active --quiet "$s" || echo "CRITICAL: $s down"
+done
+
+# HA (اگر HA استفاده می‌کنید)
+for s in pve-ha-lrm pve-ha-crm; do
+    systemctl is-active --quiet "$s" || echo "CRITICAL: $s down"
+done
+
+Storage
+bash
+
+# هر storage که active=0 یعنی مشکل
+pvesm status -format yaml 2>/dev/null | grep -B1 "active: 0" && echo "CRITICAL storage"
+# یا ساده‌تر:
+pvesm status | awk 'NR>1 && $3!="active" {print "CRITICAL:", $1}'
+
+Ceph
+bash
+
+ceph health 2>/dev/null | grep -q "HEALTH_OK" && echo OK || echo "CHECK: $(ceph health)"
+ceph -s 2>/dev/null | grep -E "HEALTH_(WARN|ERR)"
+
+فضای دیسک
+bash
+
+# هر پارتیشن بالای ۸۵٪ هشدار
+df -h --output=pcent,target | awk 'NR>1 {gsub("%","",$1); if($1>85) print "WARN:", $2, $1"%"}'
+
+Thin pool
+bash
+
+# Data% بالای ۸۰ خطرناکه
+lvs --noheadings -o lv_name,data_percent 2>/dev/null | awk '$2+0>80 {print "CRIT:", $1, $2"%"}'
+
+تسک‌های شکست‌خورده در ۲۴ ساعت گذشته
+bash
+
+pvesh get /nodes/$(hostname -s)/tasks --limit 200 --output-format json 2>/dev/null \
+  | python3 -c "import sys,json; [print(t['upid'],t.get('exitstatus')) for t in json.load(sys.stdin) if t.get('status')=='stopped' and t.get('exitstatus')!='OK']" \
+  | grep -v "WARNINGS"
+
+NTP
+bash
+
+chronyc tracking 2>/dev/null | grep -E "Leap status.*(Normal|Not synchronised)"
+# یا:
+timedatectl show -p NTPSynchronized --value
+
+بکاپ‌های اخیر
+bash
+
+# اگر آخرین بکاپ هر VM بیش از ۴۸ ساعت پیش بوده = WARNING
+pvesh get /nodes/$(hostname -s)/storage --output-format json 2>/dev/null \
+  | python3 -c "import sys,json; [print(s['storage']) for s in json.load(sys.stdin) if 'backup' in s.get('content','')]"
+
+۲) اسکریپت کامل Bash: pvcheck.sh
+
+این نسخه ساختارمند، قابل تنظیم با متغیر محیطی، و خروجی‌اش برای cron/مانیتورینگ آماده‌ست.
+bash
+
+#!/usr/bin/env bash
+# /usr/local/sbin/pvcheck.sh
+# چک‌هلث اختصاصی Proxmox — exit 0=OK, 1=WARN, 2=CRIT
+set -u
+
+# ---------- تنظیمات ----------
+NODE="$(hostname -s)"
+DISK_WARN=85
+DISK_CRIT=95
+THIN_WARN=75
+THIN_CRIT=90
+BACKUP_MAX_AGE_H=$((48))      # ساعت
+NTP_MAX_OFFSET=1.0            # ثانیه
+VERBOSE="${VERBOSE:-0}"
+
+# رنگ‌ها فقط برای TTY
+if [ -t 1 ]; then
+    R="\e[31m"; Y="\e[33m"; G="\e[32m"; N="\e[0m"
+else
+    R=""; Y=""; G=""; N=""
+fi
+
+declare -a RESULTS=()
+STATE=0    # 0=OK, 1=WARN, 2=CRIT
+
+emit() {  # emit <level> <component> <message>
+    local lvl="$1" comp="$2" msg="$3"
+    local tag
+    case "$lvl" in
+        OK)   tag="${G}OK  ${N}";;
+        WARN) tag="${Y}WARN${N}"; [ $STATE -lt 1 ] && STATE=1;;
+        CRIT) tag="${R}CRIT${N}"; STATE=2;;
+        *)    tag="UNKN";;
+    esac
+    printf "[%s] %-15s %s\n" "$tag" "$comp" "$msg"
+    RESULTS+=("$lvl|$comp|$msg")
+}
+
+# ---------- 1) کلاستر ----------
+check_cluster() {
+    if ! command -v pvecm >/dev/null 2>&1; then
+        emit OK cluster "standalone node (no cluster)"
+        return
+    fi
+    if ! pvecm status >/dev/null 2>&1; then
+        emit OK cluster "no cluster configured"
+        return
+    fi
+
+    local out
+    out="$(pvecm status 2>/dev/null)"
+
+    if echo "$out" | grep -qi "Quorate:.*Yes"; then
+        emit OK cluster "quorum OK"
+    else
+        emit CRIT cluster "QUORUM LOST"
+    fi
+
+    # نودهای آفلاین
+    local offline
+    offline="$(echo "$out" | awk '/^Nodes:/{flag=1;next} /^$/{flag=0} flag && /^[[:space:]]+[0-9]+/ {print $3}' | grep -v '(local)' | wc -l)"
+    # چک دقیق‌تر با pvecm nodes
+    if pvecm nodes 2>/dev/null | awk 'NR>1 && $4!="online"{print $3}' | grep -q .; then
+        emit WARN cluster "some nodes offline: $(pvecm nodes 2>/dev/null | awk 'NR>1 && $4!="online"{printf "%s ", $3}')"
+    else
+        emit OK cluster "all nodes online"
+    fi
+
+    # corosync rings
+    if command -v corosync-cfgtool >/dev/null 2>&1; then
+        if corosync-cfgtool -s 2>&1 | grep -qiE "FAULTY|LINK DOWN"; then
+            emit CRIT corosync "ring fault detected"
+        else
+            emit OK corosync "rings healthy"
+        fi
+    fi
+}
+
+# ---------- 2) سرویس‌ها ----------
+check_services() {
+    local svc crit=0
+    for svc in pve-cluster corosync pvestatd pvedaemon pveproxy; do
+        if ! systemctl is-active --quiet "$svc"; then
+            emit CRIT "svc:$svc" "not running"
+            crit=1
+        fi
+    done
+    [ $crit -eq 0 ] && emit OK services "core services running"
+
+    # HA (اختیاری - اگر فعال باشه)
+    if systemctl list-unit-files | grep -q '^pve-ha-lrm.service'; then
+        for svc in pve-ha-lrm pve-ha-crm; do
+            systemctl is-active --quiet "$svc" || emit CRIT "svc:$svc" "not running"
+        done
+    fi
+}
+
+# ---------- 3) Storage ----------
+check_storage() {
+    local bad
+    bad="$(pvesm status 2>/dev/null | awk 'NR>1 && $3!="active"{print $1}')"
+    if [ -n "$bad" ]; then
+        emit CRIT storage "inactive: $(echo $bad | tr '\n' ' ')"
+    else
+        emit OK storage "all active"
+    fi
+}
+
+# ---------- 4) فضای دیسک ----------
+check_disk() {
+    df -h --output=pcent,target 2>/dev/null | awk 'NR>1 {gsub("%","",$1); print $1" "$2}' | while read -r pct mnt; do
+        if [ "$pct" -ge "$DISK_CRIT" ]; then
+            emit CRIT "disk:$mnt" "${pct}% used"
+        elif [ "$pct" -ge "$DISK_WARN" ]; then
+            emit WARN "disk:$mnt" "${pct}% used"
+        fi
+    done
+    # اگر هیچ‌کدام هشدار نداد → OK
+    [ $STATE -eq 0 ] && emit OK disk "all filesystems < ${DISK_WARN}%"
+}
+
+# ---------- 5) LVM thin pool ----------
+check_thin() {
+    command -v lvs >/dev/null 2>&1 || { emit OK thin "no LVM"; return; }
+    local found=0
+    while read -r name pct; do
+        [ -z "$pct" ] && continue
+        pct="${pct%%.*}"
+        if [ "$pct" -ge "$THIN_CRIT" ]; then
+            emit CRIT "thin:$name" "${pct}% used"
+            found=1
+        elif [ "$pct" -ge "$THIN_WARN" ]; then
+            emit WARN "thin:$name" "${pct}% used"
+            found=1
+        fi
+    done < <(lvs --noheadings -o lv_name,data_percent 2>/dev/null | awk 'NF==2 && $2!=""')
+    [ $found -eq 0 ] && emit OK thin "pools < ${THIN_WARN}%"
+}
+
+# ---------- 6) Ceph ----------
+check_ceph() {
+    command -v ceph >/dev/null 2>&1 || { emit OK ceph "not installed"; return; }
+    if ! ceph -s >/dev/null 2>&1; then
+        emit CRIT ceph "unreachable"
+        return
+    fi
+    local h
+    h="$(ceph health 2>/dev/null | tr -d '[:space:]')"
+    case "$h" in
+        HEALTH_OK) emit OK ceph "HEALTH_OK";;
+        *HEALTH_ERR*) emit CRIT ceph "$h";;
+        *)            emit WARN ceph "$h";;
+    esac
+}
+
+# ---------- 7) NTP ----------
+check_ntp() {
+    local sync
+    sync="$(timedatectl show -p NTPSynchronized --value 2>/dev/null)"
+    if [ "$sync" != "yes" ]; then
+        emit CRIT ntp "not synchronized"
+        return
+    fi
+    if command -v chronyc >/dev/null 2>&1; then
+        local off
+        off="$(chronyc tracking 2>/dev/null | awk -F': *' '/System time/{print $2}' | awk '{print $1}')"
+        # offset ممکنه منفی باشه؛ قدر مطلق رو چک می‌کنیم
+        if [ -n "$off" ]; then
+            local abs
+            abs="$(echo "$off" | awk '{v=$1; if(v<0) v=-v; print v}')"
+            if awk -v a="$abs" -v m="$NTP_MAX_OFFSET" 'BEGIN{exit !(a>m)}'; then
+                emit WARN ntp "offset ${off}s"
+                return
+            fi
+        fi
+    fi
+    emit OK ntp "synchronized"
+}
+
+# ---------- 8) تسک‌های ناموفق ----------
+check_tasks() {
+    command -v pvesh >/dev/null 2>&1 || { emit OK tasks "pvesh missing"; return; }
+    local fails
+    fails="$(pvesh get /nodes/$NODE/tasks --limit 300 --output-format json 2>/dev/null \
+        | python3 - <<'PY' 2>/dev/null
+import sys,json,time
+data=json.load(sys.stdin)
+now=time.time()
+fails=[]
+for t in data:
+    if t.get('status')!='stopped': continue
+    if now - t.get('starttime',0) > 86400: continue
+    es = (t.get('exitstatus') or '')
+    if es and es!='OK' and 'WARNINGS' not in es:
+        fails.append(t.get('upid','?')[:80])
+for f in fails[:5]:
+    print(f)
+PY
+)"
+    if [ -n "$fails" ]; then
+        local n
+        n="$(echo "$fails" | wc -l)"
+        emit WARN tasks "$n failed task(s) in 24h"
+        [ "$VERBOSE" = "1" ] && echo "$fails"
+    else
+        emit OK tasks "no failed tasks in 24h"
+    fi
+}
+
+# ---------- 9) لود و حافظه ----------
+check_load() {
+    local load1 cores warn
+    load1="$(awk '{print $1}' /proc/loadavg)"
+    cores="$(nproc)"
+    warn="$(awk -v c="$cores" 'BEGIN{print c*1.5}')"
+    if awk -v l="$load1" -v w="$warn" 'BEGIN{exit !(l>w)}'; then
+        emit WARN load "load1=$load1 cores=$cores"
+    else
+        emit OK load "load1=$load1 cores=$cores"
+    fi
+}
+
+# ---------- 10) اختیاری: بکاپ اخیر ----------
+check_backups() {
+    command -v pvesh >/dev/null 2>&1 || return
+    # پیدا کردن جدیدترین بکاپ هر VM از storage های backup
+    local stale
+    stale="$(pvesh get /cluster/resources --type vm --output-format json 2>/dev/null \
+        | python3 - <<'PY' 2>/dev/null
+import sys,json,subprocess,time,os
+MAX_AGE = ${BACKUP_MAX_AGE_H}*3600
+vms=json.load(sys.stdin)
+node=os.uname().nodename
+# گرفتن حجم‌های بکاپ
+try:
+    items=json.loads(subprocess.check_output(
+        ['pvesh','get',f'/nodes/{node}/storage','--output-format','json'],
+        stderr=subprocess.DEVNULL))
+except Exception:
+    sys.exit(0)
+backup_stores=[s['storage'] for s in items if 'backup' in s.get('content','')]
+newest={}
+for st in backup_stores:
+    try:
+        vols=json.loads(subprocess.check_output(
+            ['pvesh','get',f'/nodes/{node}/storage/{st}/content',
+             '--content','backup','--output-format','json'],
+            stderr=subprocess.DEVNULL))
+    except Exception:
+        continue
+    for v in vols:
+        vid=v.get('vmid')
+        ct=v.get('ctime',0)
+        if vid and ct>newest.get(vid,0):
+            newest[vid]=ct
+now=time.time()
+for v in vms:
+    if v.get('template'): continue
+    vid=v['vmid']
+    last=newest.get(vid,0)
+    if last==0 or now-last>MAX_AGE:
+        print(f"{vid}:{v.get('name','?')}")
+PY
+)"
+    if [ -n "$stale" ]; then
+        emit WARN backups "stale or missing: $(echo "$stale" | tr '\n' ' ' | cut -c1-120)"
+    else
+        emit OK backups "fresh within ${BACKUP_MAX_AGE_H}h"
+    fi
+}
+
+# ---------- اجرا ----------
+check_cluster
+check_services
+check_storage
+check_disk
+check_thin
+check_ceph
+check_ntp
+check_tasks
+check_load
+check_backups
+
+echo "-----"
+case "$STATE" in
+    0) echo "OVERALL: OK";;
+    1) echo "OVERALL: WARNING";;
+    2) echo "OVERALL: CRITICAL";;
+esac
+exit "$STATE"
+
+استفاده
+bash
+
+chmod +x /usr/local/sbin/pvcheck.sh
+/usr/local/sbin/pvcheck.sh
+echo "exit=$?"
+
+# حالت پرحرف (جزئیات تسک‌های ناموفق)
+VERBOSE=1 /usr/local/sbin/pvcheck.sh
+
+خروجی نمونه:
+text
+
+[OK  ] cluster         quorum OK
+[OK  ] cluster         all nodes online
+[OK  ] corosync        rings healthy
+[OK  ] services        core services running
+[OK  ] storage         all active
+[OK  ] disk            all filesystems < 85%
+[WARN] thin:data       82% used
+[OK  ] ceph            HEALTH_OK
+[OK  ] ntp             synchronized
+[WARN] tasks           2 failed task(s) in 24h
+[OK  ] load            load1=0.82 cores=8
+[OK  ] backups         fresh within 48h
+-----
+OVERALL: WARNING
+
+۳) نسخهٔ Python یکپارچه با اسکریپت قبلی
+
+اگر همون pve.py رو دارید، این نسخه یکپارچه‌ست و علاوه بر خروجی متنی، JSON هم تولید می‌کنه که برای Prometheus، Zabbix، Telegram webhook یا هر مصرف‌کنندهٔ دیگه‌ای مناسب‌ه.
+python
+
+# pvcheck.py
+import json, sys, socket, subprocess, time, shutil
+from dataclasses import dataclass, asdict, field
+from typing import List
+
+NODE = socket.gethostname().split(".")[0]
+
+OK, WARN, CRIT = 0, 1, 2
+
+@dataclass
+class Check:
+    name: str
+    level: int = OK
+    message: str = ""
+    meta: dict = field(default_factory=dict)
+
+def run(cmd, timeout=10):
+    try:
+        r = subprocess.run(cmd, shell=True, capture_output=True,
+                           text=True, timeout=timeout)
+        return r.returncode, r.stdout, r.stderr
+    except subprocess.TimeoutExpired:
+        return 124, "", "timeout"
+
+# ---------- چک‌ها ----------
+
+def check_cluster() -> Check:
+    c = Check("cluster")
+    rc, out, _ = run("pvecm status 2>/dev/null")
+    if rc != 0:
+        c.message = "standalone (no cluster)"
+        return c
+    if "Quorate:          Yes" in out or "Quorate: Yes" in out:
+        c.message = "quorum OK"
+    else:
+        c.level, c.message = CRIT, "quorum lost"
+
+    # نودهای آفلاین
+    rc2, nodes_out, _ = run("pvecm nodes 2>/dev/null")
+    if rc2 == 0:
+        offline = [l.split()[2] for l in nodes_out.splitlines()[1:]
+                   if len(l.split()) >= 4 and l.split()[3] != "online"]
+        if offline:
+            c.level = max(c.level, WARN)
+            c.message += f" | offline: {','.join(offline)}"
+    return c
+
+def check_services() -> Check:
+    services = ["pve-cluster", "corosync", "pvestatd", "pvedaemon", "pveproxy"]
+    down = []
+    for s in services:
+        rc, _, _ = run(f"systemctl is-active --quiet {s}")
+        if rc != 0:
+            down.append(s)
+    c = Check("services")
+    if down:
+        c.level, c.message = CRIT, f"down: {','.join(down)}"
+    else:
+        c.message = "all running"
+    return c
+
+def check_storage() -> Check:
+    c = Check("storage")
+    rc, out, _ = run("pvesm status -format yaml 2>/dev/null")
+    if rc != 0:
+        c.level, c.message = CRIT, "pvesm unreachable"
+        return c
+    inactive = []
+    cur = None
+    for line in out.splitlines():
+        line = line.strip()
+        if line.startswith("- storage:"):
+            cur = line.split(":", 1)[1].strip()
+        elif line.startswith("active:") and cur:
+            active = line.split(":", 1)[1].strip()
+            if active in ("0", "false", "False"):
+                inactive.append(cur)
+    if inactive:
+        c.level, c.message = CRIT, f"inactive: {','.join(inactive)}"
+    else:
+        c.message = "all active"
+    return c
+
+def check_disk() -> Check:
+    c = Check("disk")
+    rc, out, _ = run("df -h --output=pcent,target 2>/dev/null")
+    hot = []
+    for line in out.splitlines()[1:]:
+        parts = line.split()
+        if len(parts) != 2: continue
+        pct = int(parts[0].rstrip("%"))
+        if pct >= 95:
+            c.level = CRIT; hot.append(f"{parts[1]}={pct}%")
+        elif pct >= 85:
+            c.level = max(c.level, WARN); hot.append(f"{parts[1]}={pct}%")
+    c.message = " ".join(hot) if hot else "all < 85%"
+    return c
+
+def check_thin() -> Check:
+    c = Check("thin")
+    if not shutil.which("lvs"):
+        c.message = "no lvm"
+        return c
+    rc, out, _ = run("lvs --noheadings -o lv_name,data_percent 2>/dev/null")
+    hot = []
+    for line in out.splitlines():
+        p = line.split()
+        if len(p) != 2 or not p[1]: continue
+        pct = float(p[1])
+        if pct >= 90:
+            c.level = CRIT; hot.append(f"{p[0]}={pct:.0f}%")
+        elif pct >= 75:
+            c.level = max(c.level, WARN); hot.append(f"{p[0]}={pct:.0f}%")
+    c.message = " ".join(hot) if hot else "all < 75%"
+    return c
+
+def check_ceph() -> Check:
+    c = Check("ceph")
+    if not shutil.which("ceph"):
+        c.message = "not installed"
+        return c
+    rc, out, _ = run("ceph health 2>/dev/null", timeout=15)
+    if rc != 0:
+        c.level, c.message = CRIT, "unreachable"
+        return c
+    out = out.strip()
+    if out == "HEALTH_OK":
+        c.message = "HEALTH_OK"
+    elif "HEALTH_ERR" in out:
+        c.level, c.message = CRIT, out
+    else:
+        c.level, c.message = WARN, out
+    return c
+
+def check_ntp() -> Check:
+    c = Check("ntp")
+    rc, out, _ = run("timedatectl show -p NTPSynchronized --value 2>/dev/null")
+    if out.strip() != "yes":
+        c.level, c.message = CRIT, "not synchronized"
+        return c
+    rc, out, _ = run("chronyc tracking 2>/dev/null")
+    if rc == 0:
+        for line in out.splitlines():
+            if line.startswith("System time"):
+                offset = line.split(":", 1)[1].strip().split()[0]
+                try:
+                    val = abs(float(offset.rstrip("s")))
+                    if val > 1.0:
+                        c.level, c.message = WARN, f"offset {offset}"
+                        return c
+                except ValueError:
+                    pass
+    c.message = "synchronized"
+    return c
+
+def check_tasks() -> Check:
+    c = Check("tasks")
+    if not shutil.which("pvesh"):
+        c.message = "pvesh missing"
+        return c
+    rc, out, _ = run(f"pvesh get /nodes/{NODE}/tasks --limit 300 --output-format json 2>/dev/null")
+    if rc != 0:
+        c.message = "unreachable"
+        return c
+    try:
+        tasks = json.loads(out)
+    except json.JSONDecodeError:
+        return c
+    now = time.time()
+    fails = []
+    for t in tasks:
+        if t.get("status") != "stopped": continue
+        if now - t.get("starttime", 0) > 86400: continue
+        es = t.get("exitstatus", "")
+        if es and es != "OK" and "WARNINGS" not in es:
+            fails.append(t.get("upid", "")[:80])
+    if fails:
+        c.level, c.message = WARN, f"{len(fails)} failed in 24h"
+        c.meta["fails"] = fails[:5]
+    else:
+        c.message = "no failures in 24h"
+    return c
+
+def check_load() -> Check:
+    c = Check("load")
+    with open("/proc/loadavg") as f:
+        load1 = float(f.read().split()[0])
+    cores = int(run("nproc")[1].strip() or 1)
+    c.message = f"load1={load1:.2f} cores={cores}"
+    if load1 > cores * 1.5:
+        c.level = WARN
+    return c
+
+# ---------- اجرا ----------
+
+CHECKS = [
+    check_cluster, check_services, check_storage, check_disk,
+    check_thin, check_ceph, check_ntp, check_tasks, check_load,
+]
+
+def main():
+    results = [fn() for fn in CHECKS]
+    overall = max((r.level for r in results), default=OK)
+
+    if "--json" in sys.argv:
+        print(json.dumps({
+            "node": NODE,
+            "timestamp": int(time.time()),
+            "overall": ["OK", "WARN", "CRIT"][overall],
+            "checks": [asdict(r) for r in results],
+        }, ensure_ascii=False, indent=2))
+        sys.exit(overall)
+
+    tags = {OK: "OK  ", WARN: "WARN", CRIT: "CRIT"}
+    for r in results:
+        print(f"[{tags[r.level]}] {r.name:<12} {r.message}")
+    print("-----")
+    print(f"OVERALL: {['OK','WARNING','CRITICAL'][overall]}")
+    sys.exit(overall)
+
+if __name__ == "__main__":
+    main()
+
+نمونهٔ خروجی JSON
+bash
+
+python3 pvcheck.py --json
+
+json
+
+{
+  "node": "pve1",
+  "timestamp": 1730900000,
+  "overall": "WARN",
+  "checks": [
+    {"name": "cluster",  "level": 0, "message": "quorum OK", "meta": {}},
+    {"name": "services", "level": 0, "message": "all running", "meta": {}},
+    {"name": "storage",  "level": 0, "message": "all active", "meta": {}},
+    {"name": "disk",     "level": 0, "message": "all < 85%", "meta": {}},
+    {"name": "thin",     "level": 1, "message": "data=82%", "meta": {}},
+    {"name": "ceph",     "level": 0, "message": "HEALTH_OK", "meta": {}},
+    {"name": "ntp",      "level": 0, "message": "synchronized", "meta": {}},
+    {"name": "tasks",    "level": 1, "message": "2 failed in 24h",
+     "meta": {"fails": ["UPID:pve1:000A...", "UPID:pve1:000B..."]}},
+    {"name": "load",     "level": 0, "message": "load1=0.82 cores=8", "meta": {}}
+  ]
+}
+
+۴) اتصال به سیستم‌های هشدار
+الف) cron + ایمیل
+cron
+
+*/5 * * * * /usr/local/sbin/pvcheck.sh >/var/log/pvcheck.log 2>&1; rc=$?; [ $rc -ne 0 ] && mail -s "PVE $HOSTNAME: $([ $rc -eq 1 ] && echo WARN || echo CRIT)" ops@example.com < /var/log/pvcheck.log
+
+ب) Telegram (نمونه با curl)
+bash
+
+#!/usr/bin/env bash
+# /usr/local/sbin/pvcheck-telegram.sh
+set -u
+OUTPUT=$(/usr/local/sbin/pvcheck.sh 2>&1)
+RC=$?
+if [ $RC -ne 0 ]; then
+    TG_TOKEN="${TG_TOKEN:?}"
+    TG_CHAT="${TG_CHAT:?}"
+    LEVEL=$([ $RC -eq 1 ] && echo "⚠️ WARNING" || echo "🚨 CRITICAL")
+    MSG="$(printf '*%s* on `%s`\n```\n%s\n```' "$LEVEL" "$(hostname -s)" "$OUTPUT")"
+    curl -s -X POST "https://api.telegram.org/bot${TG_TOKEN}/sendMessage" \
+        -d "chat_id=${TG_CHAT}" -d "parse_mode=Markdown" \
+        --data-urlencode "text=${MSG}" >/dev/null
+fi
+exit $RC
+
+ج) Prometheus textfile exporter
+
+با --json که ساختیم، خیلی راحت می‌شه metric ساخت:
+bash
+
+#!/usr/bin/env bash
+# /usr/local/sbin/pvcheck-prom.sh
+TEXTFILE_DIR="${TEXTFILE_DIR:-/var/lib/node_exporter/textfile}"
+mkdir -p "$TEXTFILE_DIR"
+OUT="$TEXTFILE_DIR/pvcheck.prom"
+
+python3 /usr/local/sbin/pvcheck.py --json | python3 - <<'PY' > "$OUT"
+import sys, json
+d = json.load(sys.stdin)
+node = d["node"]
+print("# HELP pve_check_level 0=OK 1=WARN 2=CRIT")
+print("# TYPE pve_check_level gauge")
+for c in d["checks"]:
+    print(f'pve_check_level{{node="{node}",check="{c["name"]}"}} {c["level"]}')
+print("# HELP pve_overall_level")
+print("# TYPE pve_overall_level gauge")
+lvl = {"OK":0,"WARN":1,"CRIT":2}[d["overall"]]
+print(f'pve_overall_level{{node="{node}"}} {lvl}')
+PY
+
+د) Zabbix / Icinga / Uptime Kuma
+
+چون exit code استاندارد داره، فقط کافیه در Zabbix agent یا Icinga command این رو تعریف کنید:
+text
+
+UserParameter=pve.check,/usr/local/sbin/pvcheck.sh
+
+۵) systemd timer (جایگزین مدرن cron)
+ini
+
+# /etc/systemd/system/pvcheck.service
+[Unit]
+Description=Proxmox health check
+After=network.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/pvcheck.sh
+StandardOutput=journal
+
+ini
+
+# /etc/systemd/system/pvcheck.timer
+[Unit]
+Description=Run Proxmox health check every 5 minutes
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=5min
+Unit=pvcheck.service
+
+[Install]
+WantedBy=timers.target
+
+bash
+
+systemctl daemon-reload
+systemctl enable --now pvcheck.timer
+systemctl list-timers pvcheck.timer
+journalctl -u pvcheck.service -f
+
+۶) چک‌های تخصصی بیشتر (برای مواقع خاص)
+بررسی عمیق Corosync با پیام خاص
+bash
+
+# هر پیامی غیر از "no faults" = مشکل
+corosync-cfgtool -s 2>&1 | grep -vE "no faults|status:|id:|link" | grep -q . \
+    && echo "CRITICAL: corosync ring issue"
+
+بررسی قفل‌های قدیمی روی VM
+bash
+
+# هر VM که lock داره و بیش از ۱ ساعت هست
+for vmid in $(qm list | awk 'NR>1{print $1}'); do
+    lock="$(qm config "$vmid" 2>/dev/null | grep '^lock:' | awk '{print $2}')"
+    [ -n "$lock" ] && echo "WARN: vmid=$vmid locked by '$lock'"
+done
+
+بررسی تعداد backup job های شکست‌خورده
+bash
+
+pvesh get /cluster/backup --output-format json 2>/dev/null \
+  | python3 -c "
+import sys,json,time
+now=time.time()
+for j in json.load(sys.stdin):
+    if j.get('enabled') and j.get('next-run'):
+        pass
+" 
+
+بررسی سلامت درایوها (SMART)
+bash
+
+for d in /dev/sd?; do
+    smartctl -H "$d" 2>/dev/null | grep -qE "PASSED|OK" \
+        || echo "CRIT: $d SMART failed"
+done
+
+بررسی پرشدن inode
+bash
+
+df -i --output=ipcent,target | awk 'NR>1 {gsub("%","",$1); if($1>90) print "CRIT inode:", $2, $1"%"}'
+
+جمع‌بندی: کدام رویکرد را انتخاب کنیم؟
+سناریو	پیشنهاد
+چک سریع روی SSH	چک‌های تک‌خطی (بخش ۱)
+cron/مونیتورینگ ساده	pvcheck.sh
+اتوماسیون با پایتون + JSON	pvcheck.py
+مانیتورینگ مرکزی	Prometheus + textfile exporter
+آلارم فوری	Telegram/ایمیل webhook
+
+نکتهٔ کلیدی: grep عالی‌ست برای پیام‌های پایدار (مثل Quorate: Yes, HEALTH_OK, no faults) — این پیام‌ها سال‌هاست در PVE تغییر نکردن. ولی برای هر چیزی که ساختار پیچیده داره (تسک‌ها، بکاپ‌ها، منابع) از pvesh --output-format json استفاده کنید که مقاوم‌تره به تغییر نسخه.
+
+اگر خواستید، می‌تونم یک نسخه هم بنویسم که هر نود رو از یک نود مرکزی چک کنه (cluster-wide health از یک نقطه) یا یک داشبورد HTML ساده که وضعیت همه نودها رو نشون بده.

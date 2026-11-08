@@ -1,0 +1,766 @@
+﻿ 
+
+این‌ها سناریوهایی هستند که واقعاً در محیط عملیاتی تکرار می‌شوند و اتوماسیون (Terraform/Ansible/CI-CD) را می‌شکنند. برای هر مورد: نشانه → تشخیص سریع → علت ریشه‌ای → رفع → پیشگیری.
+۱) VM گیر کرده روی Lock بعد از تسک شکست‌خورده
+
+نشانه: qm start می‌ده VM is locked (backup/migrate/snapshot). CI-CD pipeline گیر می‌کند.
+
+تشخیص:
+bash
+
+qm config <vmid> | grep '^lock:'
+pvesh get /nodes/<node>/tasks --limit 20 --output-format yaml | grep -B2 -A2 "status: running"
+
+علت: یک تسک قبلی crash کرده و lock در /etc/pve/nodes/<node>/qemu-server/<vmid>.conf باقی مانده.
+
+رفع:
+bash
+
+# اول: تسک واقعاً متوقف شده؟
+pvesh get /nodes/<node>/tasks/<UPID>/status
+# اگر stopped بود:
+qm unlock <vmid>
+# اگر واقعاً در حال اجراست، تسک را نکش — صبر کن
+
+پیشگیری: در اسکریپت CI، قبل از هر عملیات qm unlock نزنید — این کار می‌تواند دیسک را خراب کند. یک pre-check اضافه کنید که lock را با لاگ تسک تطبیق دهد.
+۲) Clone از Template به‌خاطر Linked Clone شکست می‌خورد
+
+نشانه: clone failed: cannot clone to same storage (linked clone). رایج در Terraform proxmox_vm_qemu.
+
+علت: full=0 (linked) استفاده شده ولی storage مقصد با storage template یکی نیست یا template روی storage غیرقابل linked-clone است.
+
+رفع:
+bash
+
+qm clone <template_vmid> <newid> --full 1 --storage local-lvm
+
+پیشگیری: در Terraform همیشه full = true قرار دهید، یا یک storage سازگار برای templateها اختصاص دهید (template_storage).
+۳) Cloud-init کار نمی‌کند: IP اعمال نمی‌شود
+
+نشانه: VM ساخته می‌شود ولی IP ندارد یا IP قبلی را دارد. Terraform/Ansible بعدی نمی‌تواند SSH بزند.
+
+تشخیص:
+bash
+
+qm cloudinit dump <vmid> user
+qm cloudinit dump <vmid> network
+qm config <vmid> | grep -E "ide2|ipconfig|ciuser|cipassword"
+qm agent <vmid> network-get-interfaces
+
+علت‌های رایج:
+
+    ISO cloud-init متصل نیست (ide2: ...,media=cdrom)
+
+    image استفاده‌شده cloud-init ندارد (مثل Ubuntu cloud image نیست)
+
+    qm cloudinit update بعد از تغییر تنظیمات اجرا نشده
+
+    در VM: cloud-init service فعال نیست
+
+رفع:
+bash
+
+qm set <vmid> --ide2 local:cloudinit --ciuser ubuntu --sshkeys /root/.ssh/id_rsa.pub
+qm cloudinit update <vmid>
+qm reset <vmid>
+
+داخل VM: cloud-init status --long
+
+پیشگیری: در template قبل از تبدیل به template: cloud-init clean --logs, بعد qm template.
+۴) API Token بعد از privilege separation کار نمی‌کند
+
+نشانه: Ansible/Terraform می‌گیرد 403 Permission check failed. ولی یوزر root کار می‌کند.
+
+تشخیص:
+bash
+
+pveum token list automation@pve
+pveum acl list | grep automation
+curl -k -H "Authorization: PVEAPIToken=automation@pve!ansible=SECRET" \
+  https://pve:8006/api2/json/version
+
+علت: توکن با privsep=1 (پیش‌فرض) ساخته شده ولی ACL جداگانه ندارد. توکن permission های user را ارث نمی‌برد.
+
+رفع — دو راه:
+bash
+
+# راه ۱ (توصیه): ACL جداگانه به خود توکن
+pveum acl modify /vms --tokens 'automation@pve!ansible' --roles PVEVMAdmin
+# راه ۲ (سریع، کم‌امن):
+pveum token remove automation@pve ansible
+pveum token add automation@pve ansible --privsep 0
+
+پیشگیری: در Ansible/Terraform، اسکریپت preflight با یک فراخوانی GET ساده سلامت توکن را چک کند (قبلاً در نقش pve_preflight دیدیم).
+۵) پر شدن Thin Pool وسط ساخت VM
+
+نشانه: تمام VMها freeze می‌شوند. pvesm status هنوز active است ولی qm start می‌ده no space left. پایپ‌لاین CI خراب می‌شود.
+
+تشخیص:
+bash
+
+lvs -o lv_name,data_percent,lv_size pve
+# اگر Data% بالای 95% → بحرانی
+dmsetup status | grep thin
+
+علت: snapshot های قدیمی، VMهای حذف‌شده با دیسک، یا رزرو نشده بودن فضای snapshot.
+
+رفع اضطراری:
+bash
+
+# حذف snapshot های قدیمی
+qm listsnapshot <vmid>
+qm delsnapshot <vmid> <snapname>
+
+# بزرگ کردن pool
+lvextend -L +50G /dev/pve/data
+
+پیشگیری:
+
+    Monitor (قبلاً در نقش pve_healthcheck دیدیم): هشدار در 75%، بحرانی در 90%
+
+    در Terraform full_clone = true + disk_size صریح
+
+    Cron روزانه snapshot ها را پاک کند
+
+۶) Migration گیر می‌کند یا شکست می‌خورد
+
+نشانه: qm migrate بعد از چند دقیقه timeout می‌دهد. برای load balancing یا maintenance حیاتی است.
+
+تشخیص — به ترتیب:
+bash
+
+# ۱) شبکه migration
+ping -M do -s 8972 <target-node>       # MTU check
+iperf3 -c <target-node>                 # bandwidth
+
+# ۲) storage مشترک؟
+pvesm status | grep -E "<storage>"
+# اگر storage مشترک نیست، --with-local-disks نیاز است
+
+# ۳) تسک در حال اجرا
+pvesh get /nodes/<source>/tasks --limit 5
+
+علت‌های رایج:
+
+    MTU ناهماهنگ بین سوییچ و نودها
+
+    --bwlimit پیش‌فرض صفر ولی شبکه کند
+
+    storage مشترک ولی VM local disk دارد
+
+    VM دارای PCI passthrough است (migration پشتیبانی نمی‌شود)
+
+رفع:
+bash
+
+qm migrate <vmid> <target> --online --with-local-disks --bwlimit 500000
+# اگر PCI passthrough:
+qm shutdown <vmid> && qm migrate <vmid> <target> && qm start <target>:<vmid>
+
+پیشگیری: /etc/pve/datacenter.cfg:
+text
+
+migration: type=secure,network=10.0.0.0/24
+
+۷) NTP Drift — علت پنهان اکثر مشکلات
+
+نشانه: Corosync flapping، Ceph clock skew warning، لاگ‌های out-of-order، Kerberos/SSO می‌شکند. هیچ‌کدام مستقیماً به NTP اشاره نمی‌کنند.
+
+تشخیص:
+bash
+
+chronyc tracking | grep -E "System time|Leap|Stratum"
+timedatectl status
+# اگر Leap status = "Not synchronised" → بحرانی
+
+علت: NTP server از دسترس خارج شده، VM عین نود استفاده می‌کند (بد)، یا chrony/kvm-clock drift روی VM.
+
+رفع:
+bash
+
+systemctl restart chronyd
+chronyc sources -v
+chronyc makestep      # فقط یک‌بار، اضطراری
+
+پیشگیری:
+
+    در نقش pve_preflight (قبلاً دیدیم) این را hard-fail کنید
+
+    NTP server محلی روی خود کلاستر داشته باشید
+
+    روی VMها kvm-clock را نگه دارید (نه NTP داخلی)
+
+۸) pvestatd مدام restart می‌شود
+
+نشانه: پنل کند می‌شود، آمار به‌روزرسانی نمی‌شود، Task ها اجرا نمی‌شوند ولی هیچ‌جا خطا نیست.
+
+تشخیص:
+bash
+
+systemctl status pvestatd
+journalctl -u pvestatd --since "10 min ago" | tail -50
+# دنبال خطای storage bگردید
+pvesm status
+
+علت ۹۰٪: یک storage غیرقابل دسترس (NFS unmount، iSCSI session drop، Ceph unreachable) باعث crash loop می‌شود.
+
+رفع:
+bash
+
+# storage مشکل‌دار را موقتاً غیرفعال کنید:
+# /etc/pve/storage.cfg → disable 1
+nano /etc/pve/storage.cfg
+systemctl restart pvestatd
+
+# سپس علت اصلی را حل کنید:
+mount -a
+systemctl restart iscsid
+ceph -s
+
+پیشگیری: pvestatd timeout storage را در datacenter.cfg تنظیم کنید؛ هر storage غیرحیاتی را disable کنید.
+۹) SSH بین نودها برای migration/ansible شکست می‌خورد
+
+نشانه: pvecm add یا qm migrate می‌دهد permission denied (publickey). Ansible که قبلاً کار می‌کرد، حالا وصل نمی‌شود.
+
+تشخیص:
+bash
+
+ssh -v root@<other-node>
+# بررسی /root/.ssh/authorized_keys
+cat /etc/pve/priv/authorized_keys
+ls -la /etc/pve/priv/
+
+علت‌های رایج:
+
+    pvecm updatecerts اجرا نشده بعد از تغییر IP
+
+    known_hosts قدیمی
+
+    hostname نود عوض شده ولی /etc/hosts به‌روز نشده
+
+    authorized_keys در /etc/pve/priv/ sync نشده
+
+رفع:
+bash
+
+pvecm updatecerts --force
+ssh-keygen -R <other-node>
+ssh-keyscan <other-node> >> /root/.ssh/known_hosts
+# سپس بین نودها تست:
+pvecm nodes
+
+پیشگیری: بعد از هر تغییر hostname/IP: pvecm updatecerts + restart سرویس‌ها.
+۱۰) Backup با mode=snapshot کار نمی‌کند
+
+نشانه: vzdump می‌دهد snapshot feature is not available. ولی بکاپ با suspend یا stop کار می‌کند.
+
+تشخیص:
+bash
+
+# storage مقصد باید snapshot پشتیبانی کند
+pvesm status
+cat /etc/pve/storage.cfg | grep -A5 "<storage>"
+
+# اگر LVM معمولی است (نه LVM-thin):
+lvs
+
+علت: storage از نوع lvm (نه lvmthin) یا dir روی فایل‌سیستم بدون snapshot (XFS، EXT4) نمی‌تواند snapshot بگیرد.
+
+رفع:
+bash
+
+# راه ۱: از storage دیگر استفاده کنید (LVM-thin، ZFS، Ceph)
+vzdump <vmid> --mode snapshot --storage ceph-pool
+
+# راه ۲: اگر ناچارید، suspend استفاده کنید (VM کوتاه pause می‌شود)
+vzdump <vmid> --mode suspend
+
+پیشگیری: در datacenter.cfg backup job با mode=snapshot + storage مناسب. Monitor هشدار در صورت شکست.
+۱۱) ساخت VM از Template گیر می‌کند روی clone (بدون خطا)
+
+نشانه: qm clone برمی‌گردد UPID ولی VM ظاهر نمی‌شود. qm status → does not exist. در Terraform، state خراب می‌شود.
+
+تشخیص:
+bash
+
+# UPID را از Terraform/Ansible log بگیرید، بعد:
+pvesh get /nodes/<node>/tasks/<UPID>/log --limit 50
+# دنبال error بگردید:
+# رایج: storage timeout، snapshot of template فعال، ISO lock
+
+علت‌های رایج:
+
+    Template در حال backup است (lock دارد)
+
+    Storage مقصد کند یا پر است
+
+    Template snapshot دارد که linked clone را می‌شکند
+
+رفع:
+bash
+
+# اگر تسک واقعاً گیر کرده:
+pvesh delete /nodes/<node>/tasks/<UPID>
+qm unlock <new-vmid>
+qm destroy <new-vmid> --purge 1
+# مجدد:
+qm clone <template> <newid> --full 1
+
+پیشگیری: Template را فقط با qm template بسازید، snapshot نگیرید روی template، و قبل از هر provision qm status <template> را چک کنید.
+۱۲) VM بعد از Restore بوت نمی‌شود: no bootable device
+
+نشانه: qmrestore موفق است، ولی VM بالا نمی‌آید.
+
+تشخیص:
+bash
+
+qm config <vmid> | grep -E "boot|scsi|ide|sata"
+# مقایسه با بکاپ:
+vma config /path/to/backup.vma.zst | grep -E "boot|scsi"
+
+علت: ترتیب بوت یا نام دیسک (scsi0 → virtio0) در restore با کانفیگ اصلی فرق دارد.
+
+رفع:
+bash
+
+qm set <vmid> --boot order=scsi0
+qm set <vmid> --scsi0 local-lvm:vm-<vmid>-disk-0
+qm start <vmid>
+
+پیشگیری: در Runbook بازیابی، همیشه یک qm config مقایسه‌ای قبل/بعد از restore انجام دهید.
+۱۳) HA مدام VM را migrate می‌کند (flapping)
+
+نشانه: VM هر چند دقیقه جابه‌جا می‌شود. لاگ‌های HA پرشده. سرویس unstable.
+
+تشخیص:
+bash
+
+ha-manager status
+journalctl -u pve-ha-crm --since "1 hour ago" | grep -E "fence|migrate|error"
+# بررسی heartbeat بین نودها:
+corosync-cfgtool -s
+
+علت‌های رایج:
+
+    شبکه Corosync کند یا packet loss
+
+    storage shared ناپایدار (Ceph slow ops)
+
+    max_restart خیلی پایین
+
+    نود تحت load شدید، heartbeat عقب می‌افتد
+
+رفع:
+bash
+
+# موقتاً VM را از HA خارج کنید:
+ha-manager set vm:<vmid> --state disabled
+# ریشه را حل کنید (شبکه/storage)، بعد:
+ha-manager set vm:<vmid> --state started
+
+پیشگیری: شبکه Corosync اختصاصی، monitoring روی corosync-cfgtool -s (قبلاً در healthcheck دیدیم).
+۱۴) خطای pveproxy / پنل 500 بعد از آپدیت
+
+نشانه: بعد از apt dist-upgrade، پنل 500 Internal Server Error می‌دهد ولی SSH کار می‌کند.
+
+تشخیص:
+bash
+
+journalctl -u pveproxy -n 100 --no-pager
+journalctl -u pvedaemon -n 100 --no-pager
+pveversion -v
+# دنبال mismatch بین pve-manager و proxmox-widget-toolkit بگردید:
+dpkg -l | grep -E "pve-manager|proxmox-widget"
+
+علت ۹۰٪: ارتقای نیمه‌کاره — بعضی بسته‌ها آپدیت شدند، بعضی نه.
+
+رفع:
+bash
+
+apt update
+apt --fix-broken install
+apt dist-upgrade
+# اگر گیر کرد:
+dpkg --configure -a
+systemctl restart pveproxy pvedaemon pvestatd
+
+پیشگیری: همیشه apt dist-upgrade نه فقط apt upgrade; در maintenance window؛ و اول روی یک نود.
+۱۵) Terraform/Ansible می‌گوید VM هست ولی واقعاً نیست (state drift)
+
+نشانه: terraform plan می‌گوید "no changes" ولی VM وجود ندارد. یا برعکس: می‌خواهد VM موجود را دوباره بسازد.
+
+تشخیص:
+bash
+
+# مستقیم API را چک کنید:
+curl -k -H "Authorization: PVEAPIToken=..." \
+  https://pve:8006/api2/json/nodes/<node>/qemu/<vmid>/status/current
+
+# Terraform state:
+terraform state show proxmox_vm_qemu.<name>
+
+علت‌های رایج:
+
+    VM حذف شده ولی Terraform state آپدیت نشده (کسی از UI حذف کرده)
+
+    vmid دستی ساخته شده و Terraform "تصاحبش" نمی‌کند
+
+    template/tag تغییر کرده
+
+رفع:
+bash
+
+# اگر VM واقعاً هست و فقط state نمی‌داند:
+terraform import proxmox_vm_qemu.web 110
+
+# اگر VM نیست و state فکر می‌کند هست:
+terraform state rm proxmox_vm_qemu.web
+
+# بعد plan و apply
+
+پیشگیری:
+
+    سیاست: هیچ‌کس در UI VM نمی‌سازد/حذف نمی‌کند
+
+    Drift detection در CI: nightly terraform plan -detailed-exitcode (exit 2 = drift)
+
+    lifecycle { prevent_destroy = true } روی VMهای حساس
+
+۱۶) VM با CPU steal بالا کند شده (بدون اینکه load بالا باشد)
+
+نشانه: داخل VM: %st بالای 5%. ولی روی نود top load پایین است.
+
+تشخیص:
+bash
+
+# داخل VM:
+top -bn1 | head -5
+# روی نود:
+qm config <vmid> | grep -E "cores|cpu|cputype|cpulimit"
+cat /sys/fs/cgroup/cpu/... 2>/dev/null
+nproc
+# جمع vCPU همه VMها روی نود:
+for v in $(qm list | awk 'NR>1{print $1}'); do qm config $v | grep cores; done | awk '{s+=$2} END {print s}'
+
+علت‌های رایج:
+
+    oversubscription شدید (vCPU کل > 2× هسته فیزیکی)
+
+    cpulimit خیلی پایین
+
+    CPU pinning نامناسب
+
+    KSM فعال است و کندی می‌دهد
+
+    Hyperthreading خاموش
+
+رفع:
+bash
+
+qm set <vmid> --cpulimit 0                    # برداشتن محدودیت
+qm set <vmid> --cpu host                      # اگر migration ندارید
+# اگر migration می‌خواهید:
+qm set <vmid> --cpu x86-64-v2-AES
+
+پیشگیری: در monitoring، %st هر VM را alarm کنید. مستند کنید که oversubscription حداکثر 2:1 است.
+۱۷) Container استارت نمی‌شود: cgroup یا AppArmor error
+
+نشانه: pct start <ctid> می‌دهد:
+text
+
+lxc-start: cgfsng.c: cgroup setup failed
+lxc-start: apparmor.c: apparmor denied
+
+تشخیص:
+bash
+
+pct start <ctid> --debug
+journalctl -k | tail -50
+aa-status | grep lxc
+cat /proc/cmdline | grep -o 'apparmor=[01]'
+
+علت: kernel بدون AppArmor، یا cgroup v2 سازگاری، یا lxc.apparmor.profile نادرست.
+
+رفع:
+bash
+
+# در /etc/pve/lxc/<ctid>.conf موقتاً:
+lxc.apparmor.profile: unconfined
+
+# سپس:
+pct start <ctid>
+
+اگر cgroup v2 مشکل است، در /etc/default/grub:
+text
+
+GRUB_CMDLINE_LINUX="systemd.unified_cgroup_hierarchy=1"
+
+سپس update-grub && reboot.
+
+پیشگیری: kernel pve را همیشه هم‌راستا با PVE version نگه دارید. از pve-kernel-6.x معمولی نگذارید.
+۱۸) qm destroy گیر می‌کند روی volume is still in use
+
+نشانه: بعد از destroy، دیسک‌ها باقی می‌مانند در storage. فضا آزاد نمی‌شود.
+
+تشخیص:
+bash
+
+pvesm list local-lvm --content images | grep <vmid>
+lvs | grep <vmid>
+qm config <vmid> 2>&1    # اگر VM از بین رفته
+
+علت: purge=0 (پیش‌فرض) دیسک‌ها را نگه می‌دارد، یا دیسک روی storage مشترک است.
+
+رفع:
+bash
+
+pvesm free local-lvm:vm-<vmid>-disk-0
+# یا اگر lvm-thin:
+lvremove /dev/pve/vm-<vmid>-disk-0
+
+پیشگیری: در Terraform: purge_on_destroy = true + delete_unreferenced_disks_on_destroy = true. در Ansible: state: absent با force: true.
+۱۹) pvecm گیر می‌کند روی waiting for quorum بعد از reboot
+
+نشانه: بعد از reboot نود، پنل قرمز است، /etc/pve read-only، هیچ عملیاتی انجام نمی‌شود.
+
+تشخیص:
+bash
+
+pvecm status                    # منتظر quorum
+corosync-quorumtool -s
+systemctl status corosync pve-cluster
+journalctl -u corosync -n 100
+# تعداد نودها:
+cat /etc/pve/corosync.conf | grep -A2 nodelist
+
+علت‌های رایج:
+
+    نود دوم خاموش است → quorum نداریم
+
+    شبکه corosync قطع (سوییچ/کابل)
+
+    /etc/pve/corosync.conf ناسازگار بین نودها
+
+    clock drift
+
+رفع — به ترتیب امنیت:
+bash
+
+# ۱) نودهای دیگر را بالا بیاورید
+# ۲) اگر فقط یک نود دارید (تعمداً):
+pvecm expected 1
+
+# ۳) اگر شبکه مشکل دارد، ری‌استارت corosync:
+systemctl restart corosync pve-cluster
+
+⚠️ هرگز بدون بررسی pvecm status و journalctl -u corosync، expected 1 نزنید — باعث split-brain می‌شود.
+
+پیشگیری: حداقل ۳ نود یا QDevice؛ شبکه corosync اختصاصی؛ UPS برای کلاستر؛ healthcheck قبلی.
+۲۰) TLS/SSL شکست بین ابزارها و PVE
+
+نشانه: ansible، terraform، یا proxmoxer خطای SSL: CERTIFICATE_VERIFY_FAILED می‌دهند. یا curl: (60).
+
+تشخیص:
+bash
+
+echo | openssl s_client -connect pve:8006 2>/dev/null | openssl x509 -noout -dates -subject
+# CN و SAN با FQDN/IP استفاده‌شده تطابق دارد؟
+
+علت: گواهی self-signed پیش‌فرض یا FQDN/IP در SAN گواهی موجود نیست.
+
+رفع — دو راه:
+bash
+
+# راه ۱ (DevOps درست): CA را به trust store اضافه کنید
+cp /etc/pve/pve-root-ca.pem /usr/local/share/ca-certificates/pve-ca.crt
+update-ca-certificates
+# سپس ابزارها بدون verify=false کار می‌کنند
+
+# راه ۲ (Lab): گواهی واقعی از Let's Encrypt در /etc/pve/local/pve-ssl.pem
+# راه ۳ (بد، آخرین راه): verify=false در ابزار
+
+پیشگیری: هرگز verify=False در production نگذارید (در این گفتگو pve_validate_certs: true پیش‌فرض است). CA را در golden image ابزارها taint کنید.
+۲۱) VM ساخته می‌شود ولی qm status → stopped بعد از ثانیه
+
+نشانه: CI-CD pipeline start می‌زند، تسک OK برمی‌گردد، ولی VM در ثانیه‌های بعد stopped.
+
+تشخیص:
+bash
+
+qm config <vmid>
+pvesh get /nodes/<node>/qemu/<vmid>/status/current
+pvesh get /nodes/<node>/tasks --limit 5
+# لاگ QEMU:
+journalctl -u qemu-server@<vmid> -n 50
+# یا:
+cat /var/log/pve/tasks/... | grep qmstart
+
+علت‌های رایج:
+
+    ISO بوت‌ابل تنظیم شده ولی ISO وجود ندارد
+
+    دیسک بوت وجود ندارد (no bootable device)
+
+    KVM nested virtualization نیاز است ولی VT-x در BIOS خاموش
+
+    ostype اشتباه
+
+    memory balloon خیلی پایین
+
+رفع نمونه:
+bash
+
+qm set <vmid> --boot order=scsi0
+qm set <vmid> --scsi0 local-lvm:vm-<vmid>-disk-0
+qm set <vmid> --ide2 none,media=cdrom
+qm start <vmid>
+
+پیشگیری: در Ansible/Terraform، بعد از start با qm agent ping (نیاز به qemu-guest-agent) یا qm status loop تأیید کنید VM واقعاً running است — نه فقط تسک OK.
+۲۲) qm agent timeout — Cloud-init/autoinstall گیر می‌کند
+
+نشانه: Provisioning loop منتظر qemu-guest-agent می‌ماند. Terraform با agent { enabled = true } timeout می‌دهد.
+
+تشخیص:
+bash
+
+qm config <vmid> | grep agent
+qm agent <vmid> ping
+# داخل VM (اگر دسترسی دارید):
+systemctl status qemu-guest-agent
+ls /dev/virtio-ports/
+
+علت: qemu-guest-agent در image نیست یا سرویس فعال نیست، یا agent: 1 در config ست شده ولی guest agent نیست.
+
+رفع:
+bash
+
+qm set <vmid> --agent 1
+# داخل VM: نصب qemu-guest-agent و enable
+
+پیشگیری: در template قبل از تبدیل: apt install qemu-guest-agent && systemctl enable --now qemu-guest-agent. Terraform wait_for_agent = true با timeout معقول.
+۲۳) apt upgrade در نود، Ceph را پایین می‌آورد
+
+نشانه: بعد از apt dist-upgrade روی نود، OSDها down می‌شوند. cluster health yellow/red.
+
+تشخیص:
+bash
+
+ceph -s
+ceph osd tree
+systemctl status ceph-osd@<id>
+journalctl -u ceph-osd@<id> -n 100
+
+علت: نسخه Ceph ناسازگار بین نودها، یا نود بدون drain آپدیت شده.
+
+رفع:
+bash
+
+# نود را در maintenance بگذارید:
+ceph osd set noout
+ceph osd set norebalance
+# آپدیت کنید
+apt dist-upgrade
+# بررسی نسخه:
+ceph versions
+# آزادسازی:
+ceph osd unset noout
+ceph osd unset norebalance
+
+پیشگیری: در maintenance.yml (که در Ansible نوشتیم)، قبل از آپدیت نود Ceph:
+
+    noout, norebalance, nodown
+
+    VMها را migrate کنید
+
+    بعد از آپدیت، flagها برداشته شود
+
+۲۴) qm terminal یا SPICE/konsol باز نمی‌شود
+
+نشانه: پنل باز است، VM روشن است، اما کنسول سیاه می‌ماند یا timeout.
+
+تشخیص:
+bash
+
+# روی نود:
+journalctl -u pveproxy -u pvedaemon -n 50
+# پورت 3128/5900 آزاد؟
+ss -tlnp | grep -E "3128|5900|6100"
+# در پنل، Node → System → DNS و Firewall
+
+علت‌های رایج:
+
+    فایروال پورت 3128 (SPICE proxy) را بسته
+
+    pveproxy نیاز به restart
+
+    VM display تنظیم نشده (vga: serial0 بدون ttyS0)
+
+رفع:
+bash
+
+systemctl restart pveproxy
+qm set <vmid> --vga std
+# اگر سریال:
+qm set <vmid> --serial0 socket --vga serial0
+qm terminal <vmid>
+
+پیشگیری: پورت 8006 و 3128 را از شبکه مدیریت باز بگذارید؛ فایروال PVE را قبل از تغییر در simulate تست کنید.
+دسته‌بندی بر اساس نوع incident (Runbook)
+#	سناریو	شدت	زمان تشخیص	Autoresolve؟
+۱	Lock جامانده	بالا	ثانیه	بله — qm unlock
+۲	Linked clone fail	متوسط	دقیقه	خیر
+۳	Cloud-init fail	بالا	دقیقه	خیر
+۴	Token 403	بالا	ثانیه	بله
+۵	Thin pool پر	بحرانی	دقیقه	بله — snapshot پاک
+۶	Migration fail	متوسط	دقیقه	خیر
+۷	NTP drift	بحرانی (پنهان)	ساعت	بله — chronyc makestep
+۸	pvestatd crash loop	بالا	دقیقه	بله — disable storage
+۹	SSH بین نودها	بالا	ثانیه	خیر
+۱۰	Backup fail	متوسط	دقیقه	خیر
+۱۱	Clone گیر	بالا	دقیقه	بله — kill task
+۱۲	Restore boot fail	بالا	دقیقه	خیر
+۱۳	HA flapping	متوسط	دقیقه	خیر
+۱۴	pveproxy 500	بحرانی	دقیقه	بله — apt --fix-broken
+۱۵	Terraform drift	بالا	ساعت	بله — import/state rm
+۱۶	CPU steal	پایین	ساعت	خیر
+۱۷	cgroup/AppArmor	بالا	ثانیه	بله — unconfined
+۱۸	destroy گیر	پایین	دقیقه	بله — pvesm free
+۱۹	Quorum lost	بحرانی	ثانیه	بله — expected 1 (با احتیاط)
+۲۰	TLS verify	متوسط	ثانیه	بله — CA install
+۲۱	VM خودکار stop	بالا	دقیقه	خیر
+۲۲	Guest agent timeout	متوسط	دقیقه	خیر
+۲۳	apt + Ceph	بحرانی	دقیقه	خیر
+۲۴	Console/SPICE	پایین	ثانیه	بله — restart pveproxy
+سه درس از این ۲۴ سناریو
+
+    ۸۰٪ مشکلات DevOps در Proxmox از پنج ریشه‌اند:
+
+        NTP drift
+
+        Storage/شبکه غیرقابل دسترس
+
+        Lock های جامانده
+
+        پر شدن thin pool
+
+        Permission های API Token
+
+    هر عملیاتی که UPID برمی‌گرداند، async است — همیشه wait_task با check exitstatus == "OK"، نه فقط status == "stopped".
+
+    قبل از هر بلای واقعی، pve_healthcheck (قبلاً نوشتیم) + Monitor درجه ۱ باید روی:
+
+        quorum
+
+        NTP drift
+
+        thin pool
+
+        storage active
+
+        failed tasks در ۲۴ ساعت
+
+        backup freshness
+
+    باید هشدار بدهند — بقیه، اگر تیم آماده باشد، قابل مهار هستند.
+
+اگر بخواهید، می‌توانم برای هر سناریو یک .sh اجرایی بنویسم که در Runbook شما بگذارد و به make وصل شود — یک «runbook قابل اجرا» که DevOps جدید هم بتواند از آن استفاده کند.
